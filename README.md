@@ -1,4 +1,4 @@
-# Sonus Encoder — On-Device Android Audio Converter
+# Sonus Encoder — On-Device xHE-AAC, USAC and Opus Android Audio Converter
 
 Convert MP3, FLAC, WAV, OGG, Opus, and M4A audio directly on your Android phone into genuine **ISO/IEC 23003-3 xHE-AAC v3 (eSBR)**, **MPEG-D USAC**, and **Opus 1.6.1 (RFC 6716 / RFC 7845)** files — 100% offline, with zero cloud uploads.
 
