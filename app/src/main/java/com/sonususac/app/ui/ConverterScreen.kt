@@ -47,23 +47,29 @@ import androidx.compose.material.icons.rounded.AudioFile
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.SaveAlt
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FabPosition
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -72,11 +78,15 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.SwipeToDismissBox
+import androidx.compose.material3.SwipeToDismissBoxValue
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -114,7 +124,7 @@ fun ConverterScreen(viewModel: ConverterViewModel) {
     val state by viewModel.uiState.collectAsState()
     val context = LocalContext.current
     val colors = MaterialTheme.colorScheme
-    val semantic = LocalSonusSemanticColors.current
+    var showAboutDialog by remember { mutableStateOf(false) }
 
     val filePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenMultipleDocuments()
@@ -143,12 +153,19 @@ fun ConverterScreen(viewModel: ConverterViewModel) {
         it.status == JobStatus.READY || it.status == JobStatus.ERROR
     }
 
+    if (showAboutDialog) {
+        AboutEncodersDialog(
+            versions = viewModel.encoderVersions,
+            onDismiss = { showAboutDialog = false }
+        )
+    }
+
     Scaffold(
         containerColor = colors.surface,
         topBar = {
             ExpressiveTopHeader(
                 formatBadge = state.settings.format.shortLabel,
-                queueCount = state.queue.size
+                onOpenAbout = { showAboutDialog = true }
             )
         },
         floatingActionButtonPosition = FabPosition.Center,
@@ -174,31 +191,12 @@ fun ConverterScreen(viewModel: ConverterViewModel) {
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             if (state.statusBanner != null) {
-                item {
-                    Surface(
-                        color = semantic.successContainer,
-                        shape = RoundedCornerShape(20.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.CheckCircle,
-                                contentDescription = null,
-                                tint = semantic.success,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(modifier = Modifier.width(10.dp))
-                            Text(
-                                text = state.statusBanner ?: "",
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                color = semantic.onSuccessContainer
-                            )
-                        }
-                    }
+                item(key = "banner_${state.statusBannerId}") {
+                    SwipeableStatusBanner(
+                        bannerId = state.statusBannerId,
+                        message = state.statusBanner ?: "",
+                        onDismiss = viewModel::dismissStatusBanner
+                    )
                 }
             }
 
@@ -309,11 +307,17 @@ fun ConverterScreen(viewModel: ConverterViewModel) {
                 }
             } else {
                 items(state.queue, key = { it.id }) { item ->
+                    val isPlayingInput = state.activePlaybackKey == "${item.id}:input"
+                    val isPlayingOutput = state.activePlaybackKey == "${item.id}:output"
                     QueueItemCard(
                         item = item,
                         disabled = state.isBatchRunning,
+                        isPlayingInput = isPlayingInput,
+                        isPlayingOutput = isPlayingOutput,
                         onConvert = { viewModel.convertSingle(item.id) },
                         onRemove = { viewModel.removeItem(item.id) },
+                        onTogglePlayInput = { viewModel.togglePlayInput(item.id) },
+                        onTogglePlayOutput = { viewModel.togglePlayOutput(item.id) },
                         onSave = { viewModel.saveItemToMusic(item.id) },
                         onShare = {
                             viewModel.shareIntentFor(item.id)?.let { shareIntent ->
@@ -329,10 +333,82 @@ fun ConverterScreen(viewModel: ConverterViewModel) {
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SwipeableStatusBanner(
+    bannerId: Long,
+    message: String,
+    onDismiss: () -> Unit
+) {
+    val semantic = LocalSonusSemanticColors.current
+    key(bannerId) {
+        val dismissState = rememberSwipeToDismissBoxState(
+            confirmValueChange = { value ->
+                if (value != SwipeToDismissBoxValue.Settled) {
+                    onDismiss()
+                    true
+                } else {
+                    false
+                }
+            }
+        )
+
+        SwipeToDismissBox(
+            state = dismissState,
+            enableDismissFromStartToEnd = true,
+            enableDismissFromEndToStart = true,
+            backgroundContent = {
+                Box(modifier = Modifier.fillMaxSize())
+            }
+        ) {
+            Surface(
+                color = semantic.successContainer,
+                shape = RoundedCornerShape(20.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 16.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.CheckCircle,
+                        contentDescription = null,
+                        tint = semantic.success,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Text(
+                        text = message,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = semantic.onSuccessContainer,
+                        modifier = Modifier.weight(1f),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    IconButton(
+                        onClick = onDismiss,
+                        modifier = Modifier.size(34.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Dismiss message",
+                            tint = semantic.onSuccessContainer,
+                            modifier = Modifier.size(17.dp)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun ExpressiveTopHeader(
     formatBadge: String,
-    queueCount: Int
+    onOpenAbout: () -> Unit
 ) {
     val colors = MaterialTheme.colorScheme
     Surface(
@@ -354,45 +430,162 @@ private fun ExpressiveTopHeader(
                 Surface(
                     color = colors.primaryContainer,
                     shape = RoundedCornerShape(16.dp),
-                    modifier = Modifier.size(44.dp)
+                    modifier = Modifier.size(42.dp)
                 ) {
                     Box(contentAlignment = Alignment.Center) {
                         Icon(
                             imageVector = Icons.Rounded.GraphicEq,
                             contentDescription = null,
                             tint = colors.onPrimaryContainer,
-                            modifier = Modifier.size(24.dp)
+                            modifier = Modifier.size(23.dp)
                         )
                     }
                 }
                 Spacer(modifier = Modifier.width(12.dp))
-                Column {
+                Text(
+                    text = "Sonus Encoder",
+                    style = MaterialTheme.typography.headlineMedium,
+                    color = colors.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Spacer(modifier = Modifier.width(8.dp))
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(
+                    color = colors.tertiaryContainer,
+                    shape = CircleShape
+                ) {
                     Text(
-                        text = "Sonus USAC",
-                        style = MaterialTheme.typography.headlineMedium,
-                        color = colors.onSurface
+                        text = formatBadge,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.onTertiaryContainer,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
                     )
-                    Text(
-                        text = "On-Device xHE-AAC · USAC · Opus 1.6.1",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = colors.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                }
+                FilledTonalIconButton(
+                    onClick = onOpenAbout,
+                    colors = IconButtonDefaults.filledTonalIconButtonColors(
+                        containerColor = colors.surfaceContainerHighest,
+                        contentColor = colors.onSurfaceVariant
+                    ),
+                    modifier = Modifier.size(36.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Info,
+                        contentDescription = "About encoder versions",
+                        modifier = Modifier.size(19.dp)
                     )
                 }
             }
-            Spacer(modifier = Modifier.width(8.dp))
+        }
+    }
+}
+
+@Composable
+private fun AboutEncodersDialog(
+    versions: EncoderVersionInfo,
+    onDismiss: () -> Unit
+) {
+    val colors = MaterialTheme.colorScheme
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        shape = RoundedCornerShape(28.dp),
+        containerColor = colors.surfaceContainerHigh,
+        icon = {
             Surface(
-                color = colors.tertiaryContainer,
-                shape = CircleShape
+                color = colors.primaryContainer,
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.size(48.dp)
             ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.Rounded.GraphicEq,
+                        contentDescription = null,
+                        tint = colors.onPrimaryContainer,
+                        modifier = Modifier.size(26.dp)
+                    )
+                }
+            }
+        },
+        title = {
+            Text(
+                text = "About Sonus Encoder",
+                style = MaterialTheme.typography.headlineSmall,
+                color = colors.onSurface
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    text = if (queueCount > 0) "$formatBadge · $queueCount" else formatBadge,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = colors.onTertiaryContainer,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                    text = "100% on-device native audio encoding engine built with C++11 NDK.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.onSurfaceVariant
+                )
+
+                AboutCodecCard(
+                    title = "xHE-AAC v3 (eSBR)",
+                    version = versions.exhaleVersion,
+                    detail = "ISO/IEC 23003-3 Extended HE-AAC v3 with eSBR · Codec ID mp4a.40.42 (AOT 42) · .m4a / .mp4"
+                )
+                AboutCodecCard(
+                    title = "MPEG-D USAC",
+                    version = versions.exhaleVersion,
+                    detail = "ISO/IEC 23003-3 full-bandwidth USAC core (no SBR) · Codec ID mp4a.40.42 (AOT 42) · .m4a / .mp4"
+                )
+                AboutCodecCard(
+                    title = "Opus",
+                    version = versions.opusVersion,
+                    detail = "RFC 6716 / RFC 7845 hybrid SILK + CELT · VBR Complexity 10 (6–510 kbps) · .opus / .ogg"
                 )
             }
+        },
+        confirmButton = {
+            Button(
+                onClick = onDismiss,
+                shape = CircleShape
+            ) {
+                Text("Close", style = MaterialTheme.typography.labelLarge)
+            }
+        }
+    )
+}
+
+@Composable
+private fun AboutCodecCard(
+    title: String,
+    version: String,
+    detail: String
+) {
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        color = colors.surfaceContainerLow,
+        shape = RoundedCornerShape(18.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp)
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleSmall,
+                color = colors.onSurface
+            )
+            Text(
+                text = version,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.Bold,
+                color = colors.primary
+            )
+            Text(
+                text = detail,
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.onSurfaceVariant
+            )
         }
     }
 }
@@ -958,7 +1151,7 @@ private fun <T> ExpressiveConnectedGroup(
                     .clip(shape)
                     .background(containerColor)
                     .clickable(enabled = enabled) { onSelect(item) }
-                    .padding(vertical = 12.dp, horizontal = 8.dp),
+                    .padding(vertical = 12.dp, horizontal = 6.dp),
                 contentAlignment = Alignment.Center
             ) {
                 Row(
@@ -970,16 +1163,17 @@ private fun <T> ExpressiveConnectedGroup(
                             imageVector = Icons.Rounded.Check,
                             contentDescription = null,
                             tint = contentColor,
-                            modifier = Modifier.size(15.dp)
+                            modifier = Modifier.size(13.dp)
                         )
-                        Spacer(modifier = Modifier.width(5.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
                     }
                     Text(
                         text = labelFor(item),
-                        style = MaterialTheme.typography.labelLarge,
-                        fontSize = 13.sp,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontSize = 12.sp,
                         color = contentColor,
                         maxLines = 1,
+                        softWrap = false,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
@@ -1073,12 +1267,17 @@ private fun SpecReadoutRow(label: String, value: String) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun QueueItemCard(
     item: AudioQueueItem,
     disabled: Boolean,
+    isPlayingInput: Boolean,
+    isPlayingOutput: Boolean,
     onConvert: () -> Unit,
     onRemove: () -> Unit,
+    onTogglePlayInput: () -> Unit,
+    onTogglePlayOutput: () -> Unit,
     onSave: () -> Unit,
     onShare: () -> Unit
 ) {
@@ -1199,25 +1398,36 @@ private fun QueueItemCard(
 
             if (item.status == JobStatus.READY || item.status == JobStatus.ERROR) {
                 Spacer(modifier = Modifier.height(12.dp))
-                Button(
-                    onClick = onConvert,
-                    enabled = !disabled,
-                    shape = CircleShape,
-                    contentPadding = PaddingValues(horizontal = 18.dp, vertical = 10.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = colors.primary,
-                        contentColor = colors.onPrimary
-                    )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.PlayArrow,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = if (item.status == JobStatus.ERROR) "Retry Conversion" else "Convert Track",
-                        style = MaterialTheme.typography.labelLarge
+                    Button(
+                        onClick = onConvert,
+                        enabled = !disabled,
+                        shape = CircleShape,
+                        contentPadding = PaddingValues(horizontal = 18.dp, vertical = 10.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = colors.primary,
+                            contentColor = colors.onPrimary
+                        )
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Bolt,
+                            contentDescription = null,
+                            modifier = Modifier.size(17.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = if (item.status == JobStatus.ERROR) "Retry" else "Convert",
+                            style = MaterialTheme.typography.labelLarge
+                        )
+                    }
+
+                    PlaybackPillButton(
+                        label = if (isPlayingInput) "Stop Input" else "Play Input",
+                        isPlaying = isPlayingInput,
+                        onClick = onTogglePlayInput
                     )
                 }
             }
@@ -1315,7 +1525,25 @@ private fun QueueItemCard(
                     }
                 }
 
+                // Input vs Output A/B Playback Row
                 Spacer(modifier = Modifier.height(12.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    PlaybackPillButton(
+                        label = if (isPlayingInput) "Stop Input" else "Play Input",
+                        isPlaying = isPlayingInput,
+                        onClick = onTogglePlayInput
+                    )
+                    PlaybackPillButton(
+                        label = if (isPlayingOutput) "Stop Output" else "Play Output",
+                        isPlaying = isPlayingOutput,
+                        onClick = onTogglePlayOutput
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     Button(
                         onClick = onSave,
@@ -1360,6 +1588,45 @@ private fun QueueItemCard(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun PlaybackPillButton(
+    label: String,
+    isPlaying: Boolean,
+    onClick: () -> Unit
+) {
+    val colors = MaterialTheme.colorScheme
+    val containerColor by animateColorAsState(
+        targetValue = if (isPlaying) colors.tertiaryContainer else colors.surfaceContainerHighest,
+        animationSpec = SonusMotion.ColorExpressive,
+        label = "playback_pill_bg"
+    )
+    val contentColor by animateColorAsState(
+        targetValue = if (isPlaying) colors.onTertiaryContainer else colors.onSurface,
+        animationSpec = SonusMotion.ColorExpressive,
+        label = "playback_pill_fg"
+    )
+    FilledTonalButton(
+        onClick = onClick,
+        shape = CircleShape,
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+        colors = ButtonDefaults.filledTonalButtonColors(
+            containerColor = containerColor,
+            contentColor = contentColor
+        )
+    ) {
+        Icon(
+            imageVector = if (isPlaying) Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
+            contentDescription = label,
+            modifier = Modifier.size(17.dp)
+        )
+        Spacer(modifier = Modifier.width(5.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelLarge
+        )
     }
 }
 

@@ -192,7 +192,7 @@ class ConversionRepository(private val context: Context) {
             val values = ContentValues().apply {
                 put(MediaStore.Audio.Media.DISPLAY_NAME, output.outputFilename)
                 put(MediaStore.Audio.Media.MIME_TYPE, output.mimeType)
-                put(MediaStore.Audio.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MUSIC}/SonusUSAC")
+                put(MediaStore.Audio.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MUSIC}/SonusEncoder")
                 put(MediaStore.Audio.Media.IS_PENDING, 1)
             }
             val resolver = context.contentResolver
@@ -208,11 +208,11 @@ class ConversionRepository(private val context: Context) {
             values.clear()
             values.put(MediaStore.Audio.Media.IS_PENDING, 0)
             resolver.update(itemUri, values, null, null)
-            "Music/SonusUSAC/${output.outputFilename}"
+            "Music/SonusEncoder/${output.outputFilename}"
         } else {
             val musicDir = File(
                 context.getExternalFilesDir(Environment.DIRECTORY_MUSIC),
-                "SonusUSAC"
+                "SonusEncoder"
             ).apply { mkdirs() }
             val dest = File(musicDir, output.outputFilename)
             output.outputFile.copyTo(dest, overwrite = true)

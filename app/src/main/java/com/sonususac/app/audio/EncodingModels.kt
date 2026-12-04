@@ -5,10 +5,10 @@ import kotlin.math.roundToInt
 
 enum class TargetFormat(val label: String, val shortLabel: String, val standard: String, val description: String) {
     XHE_AAC(
-        label = "xHE-AAC (eSBR)",
-        shortLabel = "xHE-AAC",
+        label = "xHE-AAC v3 (eSBR)",
+        shortLabel = "xHE-AAC v3",
         standard = "ISO/IEC 23003-3 eSBR",
-        description = "Extended HE-AAC with enhanced Spectral Band Replication for low-to-mid bitrates."
+        description = "Extended HE-AAC v3 with enhanced Spectral Band Replication for low-to-mid bitrates."
     ),
     USAC(
         label = "MPEG-D USAC",

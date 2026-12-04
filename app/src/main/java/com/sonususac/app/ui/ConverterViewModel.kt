@@ -2,6 +2,8 @@ package com.sonususac.app.ui
 
 import android.app.Application
 import android.content.Intent
+import android.media.AudioAttributes
+import android.media.MediaPlayer
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -14,6 +16,7 @@ import com.sonususac.app.audio.EncodingCatalog
 import com.sonususac.app.audio.EncodingSettings
 import com.sonususac.app.audio.SampleRateOption
 import com.sonususac.app.audio.TargetFormat
+import com.sonususac.app.nativebridge.SonusNativeEncoder
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -44,19 +47,56 @@ data class AudioQueueItem(
     val errorMessage: String? = null
 )
 
+data class EncoderVersionInfo(
+    val exhaleVersion: String,
+    val opusVersion: String
+)
+
 data class ConverterUiState(
     val settings: EncodingSettings = EncodingSettings(),
     val bitrateInputText: String = "60",
     val queue: List<AudioQueueItem> = emptyList(),
     val isBatchRunning: Boolean = false,
-    val statusBanner: String? = null
+    val statusBanner: String? = null,
+    val statusBannerId: Long = 0L,
+    val activePlaybackKey: String? = null
 )
 
 class ConverterViewModel(application: Application) : AndroidViewModel(application) {
-    private val repository = ConversionRepository(application.applicationContext)
+    private val appContext = application.applicationContext
+    private val repository = ConversionRepository(appContext)
 
     private val _uiState = MutableStateFlow(ConverterUiState())
     val uiState: StateFlow<ConverterUiState> = _uiState.asStateFlow()
+
+    private var mediaPlayer: MediaPlayer? = null
+    private var nextBannerId = 1L
+
+    val encoderVersions: EncoderVersionInfo by lazy {
+        val exhaleVer = try {
+            SonusNativeEncoder.nativeGetVersion()
+        } catch (_: Throwable) {
+            "exhale 1.2.2 (ISO/IEC 23003-3 USAC / xHE-AAC NDK)"
+        }
+        val opusVer = try {
+            SonusNativeEncoder.nativeGetOpusVersion()
+        } catch (_: Throwable) {
+            "libopus 1.6.1"
+        }
+        EncoderVersionInfo(
+            exhaleVersion = exhaleVer,
+            opusVersion = opusVer
+        )
+    }
+
+    private fun showBanner(message: String) {
+        val id = nextBannerId++
+        _uiState.update { it.copy(statusBanner = message, statusBannerId = id) }
+    }
+
+    fun dismissStatusBanner() {
+        _uiState.update { it.copy(statusBanner = null) }
+    }
 
     fun addAudioUris(uris: List<Uri>) {
         if (uris.isEmpty()) return
@@ -199,10 +239,89 @@ class ConverterViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun removeItem(id: String) {
+        val activeKey = _uiState.value.activePlaybackKey
+        if (activeKey != null && activeKey.startsWith("$id:")) {
+            stopPlayback()
+        }
         _uiState.update { state ->
             val target = state.queue.firstOrNull { it.id == id }
             target?.output?.outputFile?.delete()
             state.copy(queue = state.queue.filterNot { it.id == id })
+        }
+    }
+
+    fun togglePlayInput(id: String) {
+        val key = "$id:input"
+        if (_uiState.value.activePlaybackKey == key) {
+            stopPlayback()
+            return
+        }
+        val item = _uiState.value.queue.firstOrNull { it.id == id } ?: return
+        startPlayback(key = key) { player ->
+            player.setDataSource(appContext, item.uri)
+        }
+    }
+
+    fun togglePlayOutput(id: String) {
+        val key = "$id:output"
+        if (_uiState.value.activePlaybackKey == key) {
+            stopPlayback()
+            return
+        }
+        val outputFile = _uiState.value.queue.firstOrNull { it.id == id }?.output?.outputFile ?: return
+        if (!outputFile.exists()) {
+            showBanner("Encoded file is no longer available for playback.")
+            return
+        }
+        startPlayback(key = key) { player ->
+            player.setDataSource(outputFile.absolutePath)
+        }
+    }
+
+    fun stopPlayback() {
+        try {
+            mediaPlayer?.stop()
+        } catch (_: Exception) {
+        }
+        try {
+            mediaPlayer?.release()
+        } catch (_: Exception) {
+        }
+        mediaPlayer = null
+        _uiState.update { it.copy(activePlaybackKey = null) }
+    }
+
+    private fun startPlayback(key: String, configureSource: (MediaPlayer) -> Unit) {
+        stopPlayback()
+        val player = MediaPlayer()
+        try {
+            player.setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build()
+            )
+            configureSource(player)
+            player.setOnCompletionListener {
+                stopPlayback()
+            }
+            player.setOnErrorListener { _, _, _ ->
+                stopPlayback()
+                showBanner("Audio playback is not supported for this format on this Android device.")
+                true
+            }
+            player.prepare()
+            player.start()
+            mediaPlayer = player
+            _uiState.update { it.copy(activePlaybackKey = key) }
+        } catch (ex: Exception) {
+            try {
+                player.release()
+            } catch (_: Exception) {
+            }
+            mediaPlayer = null
+            _uiState.update { it.copy(activePlaybackKey = null) }
+            showBanner("Playback failed: ${ex.message ?: "unsupported audio format"}")
         }
     }
 
@@ -273,6 +392,7 @@ class ConverterViewModel(application: Application) : AndroidViewModel(applicatio
                     errorMessage = null
                 )
             }
+            showBanner("Encoded ${result.outputFilename}")
         } catch (ex: Exception) {
             updateItem(item.id) {
                 it.copy(
@@ -293,11 +413,9 @@ class ConverterViewModel(application: Application) : AndroidViewModel(applicatio
             try {
                 val path = repository.saveToMusicFolder(output)
                 updateItem(id) { it.copy(savedLocation = path) }
-                _uiState.update { it.copy(statusBanner = "Saved to $path") }
+                showBanner("Saved to $path")
             } catch (ex: Exception) {
-                _uiState.update {
-                    it.copy(statusBanner = "Save failed: ${ex.message ?: "storage error"}")
-                }
+                showBanner("Save failed: ${ex.message ?: "storage error"}")
             }
         }
     }
@@ -313,5 +431,10 @@ class ConverterViewModel(application: Application) : AndroidViewModel(applicatio
                 queue = state.queue.map { if (it.id == id) transform(it) else it }
             )
         }
+    }
+
+    override fun onCleared() {
+        stopPlayback()
+        super.onCleared()
     }
 }

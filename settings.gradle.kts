@@ -20,5 +20,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "SonusUSAC"
+rootProject.name = "SonusEncoder"
 include(":app")
