@@ -1,0 +1,273 @@
+package com.sonususac.app.audio
+
+import kotlin.math.abs
+import kotlin.math.roundToInt
+
+enum class TargetFormat(val label: String, val shortLabel: String, val standard: String, val description: String) {
+    XHE_AAC(
+        label = "xHE-AAC (eSBR)",
+        shortLabel = "xHE-AAC",
+        standard = "ISO/IEC 23003-3 eSBR",
+        description = "Extended HE-AAC with enhanced Spectral Band Replication for low-to-mid bitrates."
+    ),
+    USAC(
+        label = "MPEG-D USAC",
+        shortLabel = "USAC",
+        standard = "ISO/IEC 23003-3 USAC Core",
+        description = "Full-bandwidth unified speech and audio coding without SBR for transparent archival."
+    ),
+    OPUS(
+        label = "Opus 1.6.1",
+        shortLabel = "Opus 1.6.1",
+        standard = "RFC 6716 / 7845 libopus 1.6.1",
+        description = "Open royalty-free hybrid SILK + CELT codec (libopus 1.6.1 VBR, complexity 10, 6–510 kbps)."
+    )
+}
+
+enum class SampleRateOption(val label: String, val hz: Int?) {
+    AUTO("Auto", null),
+    HZ_48000("48 kHz", 48000),
+    HZ_44100("44.1 kHz", 44100),
+    HZ_32000("32 kHz", 32000),
+    HZ_24000("24 kHz", 24000)
+}
+
+enum class ChannelOption(val label: String, val count: Int?) {
+    AUTO("Auto (Match Source)", null),
+    MONO("Mono (1.0)", 1),
+    STEREO("Stereo (2.0)", 2),
+    SURROUND_5_1("5.1 Surround", 6)
+}
+
+enum class ContainerFormat(val extension: String, val mimeType: String) {
+    M4A("m4a", "audio/mp4"),
+    MP4("mp4", "audio/mp4"),
+    OPUS("opus", "audio/ogg"),
+    OGG("ogg", "audio/ogg")
+}
+
+enum class ConversionPhase {
+    IDLE,
+    DECODING,
+    ENCODING,
+    INSPECTING,
+    COMPLETED,
+    ERROR
+}
+
+data class ConversionProgressUpdate(
+    val phase: ConversionPhase,
+    val stageLabel: String,
+    val decodePercent: Int,
+    val encodePercent: Int
+)
+
+data class ExhalePreset(
+    val code: String,
+    val stereoKbps: Int,
+    val label: String,
+    val profileNote: String,
+    val usesEsbr: Boolean = false
+)
+
+data class EncodingSettings(
+    val format: TargetFormat = TargetFormat.XHE_AAC,
+    val presetCode: String = "c",
+    val customBitrateKbps: Int? = null,
+    val sampleRate: SampleRateOption = SampleRateOption.AUTO,
+    val channels: ChannelOption = ChannelOption.AUTO,
+    val container: ContainerFormat = ContainerFormat.M4A
+)
+
+data class ExhaleStats(
+    val averageBitrateKbps: Double? = null,
+    val integratedLoudnessLufs: Double? = null,
+    val samplePeakDbfs: Double? = null,
+    val rawLog: String = ""
+)
+
+data class Mp4InspectionSummary(
+    val majorBrand: String,
+    val codecString: String,
+    val audioObjectType: Int?,
+    val isUsacVerified: Boolean,
+    val isOpusVerified: Boolean = false,
+    val opusVendor: String? = null,
+    val opusPreSkip: Int? = null,
+    val atoms: List<String>
+)
+
+object EncodingCatalog {
+    const val OPUS_MIN_KBPS = 6
+    const val OPUS_MAX_KBPS = 510
+
+    val xheAacPresets = listOf(
+        ExhalePreset("a", 36, "36k", "Ultra-low bitrate speech & podcasts (eSBR)", usesEsbr = true),
+        ExhalePreset("b", 48, "48k", "Mobile streaming & mixed speech/music (eSBR)", usesEsbr = true),
+        ExhalePreset("c", 60, "60k", "Balanced xHE-AAC streaming quality (eSBR)", usesEsbr = true),
+        ExhalePreset("d", 72, "72k", "High-efficiency music streaming (eSBR)", usesEsbr = true),
+        ExhalePreset("e", 84, "84k", "Near-transparent xHE-AAC music (eSBR)", usesEsbr = true),
+        ExhalePreset("f", 96, "96k", "Broadcast & adaptive streaming high tier (eSBR)", usesEsbr = true),
+        ExhalePreset("g", 108, "108k", "Maximum eSBR fidelity tier", usesEsbr = true)
+    )
+
+    val usacPresets = listOf(
+        ExhalePreset("0", 48, "48k", "Compact USAC core (32 kHz internal bandwidth)"),
+        ExhalePreset("1", 64, "64k", "Efficient full-bandwidth USAC core"),
+        ExhalePreset("2", 80, "80k", "Standard USAC music & speech encoding"),
+        ExhalePreset("3", 96, "96k", "High-quality USAC general purpose"),
+        ExhalePreset("4", 112, "112k", "Transparent USAC stereo music"),
+        ExhalePreset("5", 128, "128k", "Reference stereo USAC mastering tier"),
+        ExhalePreset("6", 144, "144k", "High-headroom USAC distribution"),
+        ExhalePreset("7", 160, "160k", "Studio archival USAC encoding"),
+        ExhalePreset("8", 176, "176k", "Ultra-high fidelity USAC profile"),
+        ExhalePreset("9", 192, "192k", "Maximum USAC core bitrate")
+    )
+
+    val opusPresets = listOf(
+        ExhalePreset("o24", 24, "24k", "Voice, podcasts & ultra-low-bitrate streaming (SILK/Hybrid)"),
+        ExhalePreset("o32", 32, "32k", "Compact stereo voice & mobile radio"),
+        ExhalePreset("o48", 48, "48k", "Efficient fullband music & speech streaming"),
+        ExhalePreset("o64", 64, "64k", "Balanced Opus 1.6.1 music streaming tier"),
+        ExhalePreset("o96", 96, "96k", "High-fidelity streaming (YouTube / Web default tier)"),
+        ExhalePreset("o128", 128, "128k", "Perceptually transparent stereo music (CELT fullband)"),
+        ExhalePreset("o192", 192, "192k", "High-headroom archival & complex transient music"),
+        ExhalePreset("o256", 256, "256k", "Studio-reference Opus mastering tier")
+    )
+
+    fun presetsFor(format: TargetFormat): List<ExhalePreset> = when (format) {
+        TargetFormat.XHE_AAC -> xheAacPresets
+        TargetFormat.USAC -> usacPresets
+        TargetFormat.OPUS -> opusPresets
+    }
+
+    fun containersFor(format: TargetFormat): List<ContainerFormat> =
+        if (format == TargetFormat.OPUS) {
+            listOf(ContainerFormat.OPUS, ContainerFormat.OGG)
+        } else {
+            listOf(ContainerFormat.M4A, ContainerFormat.MP4)
+        }
+
+    fun defaultContainerFor(format: TargetFormat): ContainerFormat =
+        if (format == TargetFormat.OPUS) ContainerFormat.OPUS else ContainerFormat.M4A
+
+    fun sampleRatesFor(format: TargetFormat): List<SampleRateOption> =
+        if (format == TargetFormat.OPUS) {
+            listOf(SampleRateOption.AUTO, SampleRateOption.HZ_48000, SampleRateOption.HZ_24000)
+        } else {
+            SampleRateOption.entries
+        }
+
+    fun presetForCode(format: TargetFormat, code: String): ExhalePreset {
+        val list = presetsFor(format)
+        return list.firstOrNull { it.code == code } ?: list[minOf(2, list.lastIndex)]
+    }
+
+    fun effectiveBitrateKbps(stereoKbps: Int, channels: Int, format: TargetFormat = TargetFormat.XHE_AAC): Int {
+        val factor = when (channels) {
+            1 -> 0.5
+            6 -> 2.5
+            else -> 1.0
+        }
+        val scaled = (stereoKbps * factor).roundToInt()
+        return if (format == TargetFormat.OPUS) {
+            scaled.coerceIn(OPUS_MIN_KBPS, OPUS_MAX_KBPS)
+        } else {
+            scaled
+        }
+    }
+
+    fun resolveTargetBitrateKbps(settings: EncodingSettings, channels: Int): Int {
+        if (settings.format == TargetFormat.OPUS && settings.customBitrateKbps != null) {
+            return settings.customBitrateKbps.coerceIn(OPUS_MIN_KBPS, OPUS_MAX_KBPS)
+        }
+        val preset = presetForCode(settings.format, settings.presetCode)
+        return effectiveBitrateKbps(preset.stereoKbps, channels, settings.format)
+    }
+
+    fun nearestPresetForBitrate(format: TargetFormat, targetKbps: Int, channels: Int): ExhalePreset {
+        val list = presetsFor(format)
+        return list.minByOrNull { preset ->
+            abs(effectiveBitrateKbps(preset.stereoKbps, channels, format) - targetKbps)
+        } ?: list.first()
+    }
+
+    fun explainBitrate(settings: EncodingSettings, channels: Int): String {
+        if (settings.format == TargetFormat.OPUS && settings.customBitrateKbps != null) {
+            val kbps = settings.customBitrateKbps.coerceIn(OPUS_MIN_KBPS, OPUS_MAX_KBPS)
+            val perStereo = when (channels) {
+                1 -> kbps * 2
+                6 -> (kbps / 2.5).roundToInt()
+                else -> kbps
+            }
+            return when {
+                perStereo < 24 -> "Custom $kbps kbps VBR · Ultra-low-bitrate speech & voice notes (SILK mode)"
+                perStereo < 40 -> "Custom $kbps kbps VBR · Compact voice, podcasts & low-bandwidth radio (SILK/Hybrid)"
+                perStereo < 64 -> "Custom $kbps kbps VBR · Efficient fullband speech & mobile music streaming"
+                perStereo < 96 -> "Custom $kbps kbps VBR · Balanced Opus 1.6.1 music streaming tier"
+                perStereo < 128 -> "Custom $kbps kbps VBR · High-fidelity streaming (YouTube / Web quality tier)"
+                perStereo < 192 -> "Custom $kbps kbps VBR · Perceptually transparent music (CELT fullband)"
+                perStereo < 256 -> "Custom $kbps kbps VBR · High-headroom archival & complex transient music"
+                else -> "Custom $kbps kbps VBR · Studio-reference mastering & surround headroom"
+            }
+        }
+        val preset = presetForCode(settings.format, settings.presetCode)
+        return preset.profileNote
+    }
+
+    fun snapSampleRate(
+        sourceHz: Int,
+        option: SampleRateOption,
+        format: TargetFormat = TargetFormat.XHE_AAC
+    ): Int {
+        if (format == TargetFormat.OPUS) {
+            return when (option) {
+                SampleRateOption.HZ_24000 -> 24000
+                SampleRateOption.HZ_48000 -> 48000
+                SampleRateOption.AUTO -> if (sourceHz in 1..24000) 24000 else 48000
+                else -> 48000
+            }
+        }
+        option.hz?.let { return it }
+        val valid = listOf(24000, 32000, 44100, 48000)
+        return valid.minByOrNull { abs(it - sourceHz) } ?: 48000
+    }
+
+    fun resolveChannels(sourceChannels: Int, option: ChannelOption): Int {
+        option.count?.let { return it }
+        return when {
+            sourceChannels <= 1 -> 1
+            sourceChannels >= 6 -> 6
+            else -> 2
+        }
+    }
+
+    fun parseExhaleLog(raw: String): ExhaleStats {
+        val clean = raw.replace(Regex("\\u001B\\[[0-9;]*m"), "")
+        val avgRegex = Regex(
+            "actual average(?:\\s+incl\\.\\s+SBR\\s+data)?\\s+([0-9]+(?:\\.[0-9]+)?)\\s*(?:kbit/s|kbps)",
+            RegexOption.IGNORE_CASE
+        )
+        val lufsRegex = Regex("(-?[0-9]+(?:\\.[0-9]+)?)\\s*LUFS", RegexOption.IGNORE_CASE)
+        val peakRegex = Regex("(-?[0-9]+(?:\\.[0-9]+)?)\\s*dBFS", RegexOption.IGNORE_CASE)
+
+        return ExhaleStats(
+            averageBitrateKbps = avgRegex.find(clean)?.groupValues?.getOrNull(1)?.toDoubleOrNull(),
+            integratedLoudnessLufs = lufsRegex.find(clean)?.groupValues?.getOrNull(1)?.toDoubleOrNull(),
+            samplePeakDbfs = peakRegex.find(clean)?.groupValues?.getOrNull(1)?.toDoubleOrNull(),
+            rawLog = clean.trim()
+        )
+    }
+
+    fun buildOutputName(originalName: String, format: TargetFormat, container: ContainerFormat): String {
+        val base = originalName.substringBeforeLast('.').ifBlank { "sonus_track" }
+            .replace(Regex("[^a-zA-Z0-9._ -]"), "_")
+            .trim()
+        val tag = when (format) {
+            TargetFormat.XHE_AAC -> "xheaac"
+            TargetFormat.USAC -> "usac"
+            TargetFormat.OPUS -> "opus"
+        }
+        return "${base}_${tag}.${container.extension}"
+    }
+}

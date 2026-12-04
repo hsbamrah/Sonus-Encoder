@@ -1,0 +1,122 @@
+#include <functional>
+#include <jni.h>
+#include <string>
+
+#include "exhale_bridge.h"
+#include "opus_bridge.h"
+
+namespace {
+
+std::string jstringToStdString(JNIEnv* env, jstring jstr) {
+    if (jstr == nullptr) {
+        return std::string();
+    }
+    const char* utf = env->GetStringUTFChars(jstr, nullptr);
+    if (utf == nullptr) {
+        return std::string();
+    }
+    std::string out(utf);
+    env->ReleaseStringUTFChars(jstr, utf);
+    return out;
+}
+
+jobject makeNativeResult(JNIEnv* env, int exitCode, const std::string& log) {
+    jclass resultClass = env->FindClass("com/sonususac/app/nativebridge/NativeEncodeResult");
+    if (resultClass == nullptr) {
+        return nullptr;
+    }
+    jmethodID ctor = env->GetMethodID(resultClass, "<init>", "(ILjava/lang/String;)V");
+    if (ctor == nullptr) {
+        return nullptr;
+    }
+    jstring jLog = env->NewStringUTF(log.c_str());
+    return env->NewObject(resultClass, ctor, static_cast<jint>(exitCode), jLog);
+}
+
+std::function<void(int)> makeJniProgressCallback(JNIEnv* env, jobject jListener) {
+    if (jListener == nullptr) {
+        return nullptr;
+    }
+    jclass listenerClass = env->GetObjectClass(jListener);
+    if (listenerClass == nullptr) {
+        return nullptr;
+    }
+    jmethodID onProgressMid = env->GetMethodID(listenerClass, "onProgress", "(I)V");
+    env->DeleteLocalRef(listenerClass);
+    if (onProgressMid == nullptr) {
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+        }
+        return nullptr;
+    }
+    return [env, jListener, onProgressMid](int percent) {
+        env->CallVoidMethod(jListener, onProgressMid, static_cast<jint>(percent));
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+        }
+    };
+}
+
+} // namespace
+
+extern "C" JNIEXPORT jobject JNICALL
+Java_com_sonususac_app_nativebridge_SonusNativeEncoder_nativeEncodeWav(
+    JNIEnv* env,
+    jobject /* thiz */,
+    jstring jPresetCode,
+    jstring jInputWavPath,
+    jstring jOutputMp4Path,
+    jobject jProgressListener
+) {
+    const std::string presetCode = jstringToStdString(env, jPresetCode);
+    const std::string inputWavPath = jstringToStdString(env, jInputWavPath);
+    const std::string outputMp4Path = jstringToStdString(env, jOutputMp4Path);
+    const std::function<void(int)> progressCb = makeJniProgressCallback(env, jProgressListener);
+
+    const ExhaleBridgeResult result = runExhaleEncode(
+        presetCode,
+        inputWavPath,
+        outputMp4Path,
+        progressCb
+    );
+    return makeNativeResult(env, result.exitCode, result.log);
+}
+
+extern "C" JNIEXPORT jobject JNICALL
+Java_com_sonususac_app_nativebridge_SonusNativeEncoder_nativeEncodeOpusWav(
+    JNIEnv* env,
+    jobject /* thiz */,
+    jint jBitrateKbps,
+    jstring jInputWavPath,
+    jstring jOutputOpusPath,
+    jobject jProgressListener
+) {
+    const std::string inputWavPath = jstringToStdString(env, jInputWavPath);
+    const std::string outputOpusPath = jstringToStdString(env, jOutputOpusPath);
+    const std::function<void(int)> progressCb = makeJniProgressCallback(env, jProgressListener);
+
+    const OpusBridgeResult result = runOpusEncode(
+        static_cast<int>(jBitrateKbps),
+        inputWavPath,
+        outputOpusPath,
+        progressCb
+    );
+    return makeNativeResult(env, result.exitCode, result.log);
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_sonususac_app_nativebridge_SonusNativeEncoder_nativeGetVersion(
+    JNIEnv* env,
+    jobject /* thiz */
+) {
+    return env->NewStringUTF("exhale 1.2.2 (ISO/IEC 23003-3 USAC / xHE-AAC NDK)");
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_sonususac_app_nativebridge_SonusNativeEncoder_nativeGetOpusVersion(
+    JNIEnv* env,
+    jobject /* thiz */
+) {
+    const std::string ver = getSonusOpusVersion();
+    return env->NewStringUTF(ver.c_str());
+}

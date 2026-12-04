@@ -1,1 +1,26 @@
-# Sonus-v4
+# Sonus USAC — On-Device Android Audio Converter
+
+Convert MP3, FLAC, WAV, OGG, Opus, and M4A audio directly on your Android phone into genuine **ISO/IEC 23003-3 xHE-AAC (eSBR)**, **MPEG-D USAC**, and **Opus 1.6.1 (RFC 6716 / RFC 7845)** files — 100% offline, with zero cloud uploads.
+
+## Architecture
+
+- **On-Device Decoding & Resampling (`OnDeviceAudioDecoder.kt`)**: Uses Android's built-in `MediaExtractor` and `MediaCodec` to decode MP3, FLAC, OGG, Opus, AAC, and WAV into 16-bit PCM WAV, with linear resampling (`24 / 32 / 44.1 / 48 kHz`) and channel remixing (`Mono / Stereo / 5.1`).
+- **Native C++11 NDK Encoders (`app/src/main/cpp/`)**:
+  - Bundles official **`exhale` v1.2.2** for ISO/IEC 23003-3 xHE-AAC (eSBR) and full-bandwidth MPEG-D USAC (`.m4a` / `.mp4`).
+  - Bundles official **Xiph `libopus` 1.6.1** + RFC 7845 Ogg Opus muxer (`opus_bridge.cpp`) for Opus 1.6.1 VBR complexity 10 encoding (`6–510 kbps`, Mono / Stereo / 5.1 surround, `.opus` / `.ogg`).
+  - Compiled natively via CMake into `libsonus_exhale.so` (`arm64-v8a`, `armeabi-v7a`, `x86_64`).
+- **Bitstream Inspector (`Mp4AtomInspector.kt`)**: Parses both ISO BMFF (`mp4a.40.42` / Audio Object Type 42) and RFC 7845 Ogg Opus (`OpusHead` + `OpusTags` `libopus 1.6.1`) headers on-device alongside measured LUFS loudness, peak dBFS, and actual average bitrate.
+- **Jetpack Compose Studio UI (`ConverterScreen.kt`)**: Edge-to-edge Android 15+ safe insets (`statusBarsPadding()` + light system bars), live moving percentage progress bars for both **Decoding (0–100%)** and **Native C++ Encoding (0–100%)** via JNI callbacks, manual bitrate input/slider/presets with server-app-style bitrate explanations and expandable Bitrate Guide, sample rate selector, channel configuration, dynamic container toggle, and direct save to `Music/SonusUSAC` via `MediaStore` or share via `FileProvider`.
+
+## How to Build the APK
+
+### Option 1: Android Studio (Local)
+1. Install **Android Studio** (Ladybug or newer) with **Android SDK 35**, **NDK**, and **CMake 3.22.1** (via *SDK Manager -> SDK Tools*).
+2. Open this folder (`SonusUSAC-Android`) in Android Studio and wait for Gradle Sync to finish.
+3. Click **Build -> Build Bundle(s) / APK(s) -> Build APK(s)**.
+4. Find the generated APK at `app/build/outputs/apk/debug/app-debug.apk` and install it on your Android 8.0+ (API 26+) device.
+
+### Option 2: GitHub Actions (No Local Android Studio Required)
+1. Push this folder to a GitHub repository.
+2. Open the **Actions** tab and run **Build Android APK**.
+3. Download the `sonus-usac-debug-apk` artifact directly from the workflow run.

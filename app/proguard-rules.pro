@@ -1,0 +1,4 @@
+-keep class com.sonususac.app.nativebridge.SonusNativeEncoder { *; }
+-keep class com.sonususac.app.nativebridge.NativeEncodeResult { *; }
+-keep interface com.sonususac.app.nativebridge.NativeProgressListener { *; }
+-keep class * implements com.sonususac.app.nativebridge.NativeProgressListener { *; }
