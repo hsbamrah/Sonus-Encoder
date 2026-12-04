@@ -10,7 +10,7 @@ Convert MP3, FLAC, WAV, OGG, Opus, and M4A audio directly on your Android phone 
   - Bundles official **Xiph `libopus` 1.6.1** + RFC 7845 Ogg Opus muxer (`opus_bridge.cpp`) for Opus 1.6.1 VBR complexity 10 encoding (`6–510 kbps`, Mono / Stereo / 5.1 surround, `.opus` / `.ogg`).
   - Compiled natively via CMake into `libsonus_exhale.so` (`arm64-v8a`, `armeabi-v7a`, `x86_64`).
 - **Bitstream Inspector (`Mp4AtomInspector.kt`)**: Parses both ISO BMFF (`mp4a.40.42` / Audio Object Type 42) and RFC 7845 Ogg Opus (`OpusHead` + `OpusTags` `libopus 1.6.1`) headers on-device alongside measured LUFS loudness, peak dBFS, and actual average bitrate.
-- **Jetpack Compose Studio UI (`ConverterScreen.kt`)**: Edge-to-edge Android 15+ safe insets (`statusBarsPadding()` + light system bars), live moving percentage progress bars for both **Decoding (0–100%)** and **Native C++ Encoding (0–100%)** via JNI callbacks, manual bitrate input/slider/presets with server-app-style bitrate explanations and expandable Bitrate Guide, sample rate selector, channel configuration, dynamic container toggle, and direct save to `Music/SonusUSAC` via `MediaStore` or share via `FileProvider`.
+- **Material 3 Expressive Compose UI (`SonusTheme.kt`, `ConverterScreen.kt`)**: Supports Android 12+ Dynamic Color alongside custom Material 3 Expressive light/dark tonal palettes, expressive typography, spring-morphing connected button groups and selection tiles, a floating pill action toolbar, animated wavy linear progress bars for both **Decoding (0–100%)** and **Native C++ Encoding (0–100%)**, spring-expandable Bitrate Guide with bitrate explanations, and full Android 15+ edge-to-edge safe insets (`statusBarsPadding()` + `navigationBarsPadding()`).
 
 ## How to Build the APK
 

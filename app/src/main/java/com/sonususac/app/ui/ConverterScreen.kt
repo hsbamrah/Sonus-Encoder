@@ -3,52 +3,71 @@ package com.sonususac.app.ui
 import android.content.Intent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.AudioFile
-import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.DeleteOutline
-import androidx.compose.material.icons.filled.ErrorOutline
-import androidx.compose.material.icons.filled.ExpandLess
-import androidx.compose.material.icons.filled.ExpandMore
-import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.SaveAlt
-import androidx.compose.material.icons.filled.Share
-import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AudioFile
+import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.SaveAlt
+import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FabPosition
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
@@ -64,7 +83,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -80,12 +105,16 @@ import com.sonususac.app.audio.EncodingSettings
 import com.sonususac.app.audio.SampleRateOption
 import com.sonususac.app.audio.TargetFormat
 import java.util.Locale
+import kotlin.math.PI
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 @Composable
 fun ConverterScreen(viewModel: ConverterViewModel) {
     val state by viewModel.uiState.collectAsState()
     val context = LocalContext.current
+    val colors = MaterialTheme.colorScheme
+    val semantic = LocalSonusSemanticColors.current
 
     val filePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenMultipleDocuments()
@@ -110,83 +139,70 @@ fun ConverterScreen(viewModel: ConverterViewModel) {
         )
     }
 
+    val actionableCount = state.queue.count {
+        it.status == JobStatus.READY || it.status == JobStatus.ERROR
+    }
+
     Scaffold(
-        containerColor = SonusColors.Canvas,
+        containerColor = colors.surface,
         topBar = {
-            Surface(color = SonusColors.Surface) {
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .statusBarsPadding()
-                            .padding(horizontal = 16.dp, vertical = 14.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column {
-                            Text(
-                                text = "Sonus USAC",
-                                fontSize = 19.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = SonusColors.Ink
-                            )
-                            Text(
-                                text = "On-Device xHE-AAC · USAC · Opus 1.6.1",
-                                fontSize = 12.sp,
-                                color = SonusColors.InkMuted
-                            )
-                        }
-                        Button(
-                            onClick = openAudioPicker,
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = SonusColors.Ink,
-                                contentColor = Color.White
-                            ),
-                            shape = RoundedCornerShape(10.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Add,
-                                contentDescription = "Add audio files",
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Add Audio", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                        }
-                    }
-                    HorizontalDivider(color = SonusColors.Border)
-                }
-            }
+            ExpressiveTopHeader(
+                formatBadge = state.settings.format.shortLabel,
+                queueCount = state.queue.size
+            )
+        },
+        floatingActionButtonPosition = FabPosition.Center,
+        floatingActionButton = {
+            ExpressiveFloatingToolbar(
+                actionableCount = actionableCount,
+                isBatchRunning = state.isBatchRunning,
+                onAddAudio = openAudioPicker,
+                onConvertAll = viewModel::convertAllReady
+            )
         }
     ) { innerPadding ->
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPadding)
-                .padding(horizontal = 16.dp),
+                .padding(top = innerPadding.calculateTopPadding()),
+            contentPadding = PaddingValues(
+                start = 16.dp,
+                end = 16.dp,
+                top = 6.dp,
+                bottom = 120.dp
+            ),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            item { Spacer(modifier = Modifier.height(2.dp)) }
-
             if (state.statusBanner != null) {
                 item {
                     Surface(
-                        color = SonusColors.SuccessSoft,
-                        shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(1.dp, SonusColors.Success.copy(alpha = 0.25f)),
+                        color = semantic.successContainer,
+                        shape = RoundedCornerShape(20.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text(
-                            text = state.statusBanner ?: "",
-                            color = SonusColors.Success,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Medium,
-                            modifier = Modifier.padding(12.dp)
-                        )
+                        Row(
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.CheckCircle,
+                                contentDescription = null,
+                                tint = semantic.success,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Text(
+                                text = state.statusBanner ?: "",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = semantic.onSuccessContainer
+                            )
+                        }
                     }
                 }
             }
 
-            // Encoding Settings Card
+            // Expressive Encoding Settings Surface
             item {
                 EncodingSettingsCard(
                     settings = state.settings,
@@ -202,76 +218,91 @@ fun ConverterScreen(viewModel: ConverterViewModel) {
                 )
             }
 
-            // Queue Header & Convert All CTA
+            // Expressive Queue Section Header
             item {
-                val actionableCount = state.queue.count {
-                    it.status == JobStatus.READY || it.status == JobStatus.ERROR
-                }
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 4.dp, vertical = 2.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = "Conversion Queue (${state.queue.size})",
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = SonusColors.Ink
-                    )
-                    Button(
-                        onClick = viewModel::convertAllReady,
-                        enabled = actionableCount > 0 && !state.isBatchRunning,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = SonusColors.Accent,
-                            contentColor = Color.White,
-                            disabledContainerColor = SonusColors.Border,
-                            disabledContentColor = SonusColors.InkMuted
-                        ),
-                        shape = RoundedCornerShape(10.dp)
-                    ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
-                            text = if (state.isBatchRunning) "Encoding..." else "Convert Queue",
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold
+                            text = "Conversion Queue",
+                            style = MaterialTheme.typography.titleLarge,
+                            color = colors.onSurface
                         )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Surface(
+                            color = colors.secondaryContainer,
+                            shape = CircleShape
+                        ) {
+                            Text(
+                                text = "${state.queue.size}",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = colors.onSecondaryContainer,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp)
+                            )
+                        }
+                    }
+                    if (state.isBatchRunning) {
+                        Surface(
+                            color = colors.primaryContainer,
+                            shape = CircleShape
+                        ) {
+                            Text(
+                                text = "Encoding",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = colors.onPrimaryContainer,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                            )
+                        }
                     }
                 }
             }
 
             if (state.queue.isEmpty()) {
                 item {
-                    Card(
-                        colors = CardDefaults.cardColors(containerColor = SonusColors.Surface),
-                        border = BorderStroke(1.dp, SonusColors.Border),
-                        shape = RoundedCornerShape(16.dp),
+                    Surface(
+                        color = colors.surfaceContainerLow,
+                        shape = RoundedCornerShape(28.dp),
                         modifier = Modifier
                             .fillMaxWidth()
+                            .clip(RoundedCornerShape(28.dp))
                             .clickable(onClick = openAudioPicker)
                     ) {
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(vertical = 32.dp, horizontal = 20.dp),
+                                .padding(vertical = 32.dp, horizontal = 24.dp),
                             horizontalAlignment = Alignment.CenterHorizontally
                         ) {
-                            Icon(
-                                imageVector = Icons.Default.AudioFile,
-                                contentDescription = null,
-                                tint = SonusColors.Accent,
-                                modifier = Modifier.size(34.dp)
-                            )
-                            Spacer(modifier = Modifier.height(10.dp))
+                            Surface(
+                                color = colors.primaryContainer,
+                                shape = RoundedCornerShape(20.dp),
+                                modifier = Modifier.size(60.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.AudioFile,
+                                        contentDescription = null,
+                                        tint = colors.onPrimaryContainer,
+                                        modifier = Modifier.size(30.dp)
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.height(14.dp))
                             Text(
-                                text = "Select MP3, FLAC, WAV, OGG, or M4A",
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = SonusColors.Ink
+                                text = "Tap to load audio files",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = colors.onSurface
                             )
-                            Spacer(modifier = Modifier.height(4.dp))
+                            Spacer(modifier = Modifier.height(6.dp))
                             Text(
-                                text = "Decodes with Android MediaCodec and encodes offline via native exhale v1.2.2 + libopus 1.6.1 C++ NDK.",
-                                fontSize = 12.sp,
-                                color = SonusColors.InkMuted
+                                text = "Supports MP3, FLAC, WAV, OGG, Opus, and M4A. Decodes via MediaCodec and encodes 100% offline with native exhale v1.2.2 + libopus 1.6.1.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.onSurfaceVariant
                             )
                         }
                     }
@@ -294,8 +325,162 @@ fun ConverterScreen(viewModel: ConverterViewModel) {
                     )
                 }
             }
+        }
+    }
+}
 
-            item { Spacer(modifier = Modifier.height(24.dp)) }
+@Composable
+private fun ExpressiveTopHeader(
+    formatBadge: String,
+    queueCount: Int
+) {
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        color = colors.surface,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .statusBarsPadding()
+                .padding(horizontal = 20.dp, vertical = 14.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.weight(1f)
+            ) {
+                Surface(
+                    color = colors.primaryContainer,
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.size(44.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Rounded.GraphicEq,
+                            contentDescription = null,
+                            tint = colors.onPrimaryContainer,
+                            modifier = Modifier.size(24.dp)
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.width(12.dp))
+                Column {
+                    Text(
+                        text = "Sonus USAC",
+                        style = MaterialTheme.typography.headlineMedium,
+                        color = colors.onSurface
+                    )
+                    Text(
+                        text = "On-Device xHE-AAC · USAC · Opus 1.6.1",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.width(8.dp))
+            Surface(
+                color = colors.tertiaryContainer,
+                shape = CircleShape
+            ) {
+                Text(
+                    text = if (queueCount > 0) "$formatBadge · $queueCount" else formatBadge,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = colors.onTertiaryContainer,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Material 3 Expressive floating docked toolbar containing tactile pill actions
+ * for picking audio and triggering batch conversion.
+ */
+@Composable
+private fun ExpressiveFloatingToolbar(
+    actionableCount: Int,
+    isBatchRunning: Boolean,
+    onAddAudio: () -> Unit,
+    onConvertAll: () -> Unit
+) {
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        color = colors.surfaceContainerHighest,
+        shape = CircleShape,
+        tonalElevation = 6.dp,
+        shadowElevation = 8.dp,
+        modifier = Modifier
+            .navigationBarsPadding()
+            .padding(horizontal = 16.dp)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            FilledTonalButton(
+                onClick = onAddAudio,
+                enabled = !isBatchRunning,
+                shape = CircleShape,
+                contentPadding = PaddingValues(horizontal = 18.dp, vertical = 12.dp),
+                colors = ButtonDefaults.filledTonalButtonColors(
+                    containerColor = colors.secondaryContainer,
+                    contentColor = colors.onSecondaryContainer
+                )
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Add,
+                    contentDescription = "Add audio files",
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = "Add Audio",
+                    style = MaterialTheme.typography.labelLarge
+                )
+            }
+
+            Button(
+                onClick = onConvertAll,
+                enabled = actionableCount > 0 && !isBatchRunning,
+                shape = CircleShape,
+                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = colors.primary,
+                    contentColor = colors.onPrimary,
+                    disabledContainerColor = colors.surfaceContainerHigh,
+                    disabledContentColor = colors.onSurfaceVariant
+                )
+            ) {
+                if (isBatchRunning) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = colors.onSurfaceVariant
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Encoding...",
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Rounded.Bolt,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = if (actionableCount > 0) "Convert ($actionableCount)" else "Convert",
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                }
+            }
         }
     }
 }
@@ -314,6 +499,7 @@ private fun EncodingSettingsCard(
     onSelectContainer: (ContainerFormat) -> Unit,
     onReset: () -> Unit
 ) {
+    val colors = MaterialTheme.colorScheme
     val presets = EncodingCatalog.presetsFor(settings.format)
     val activePreset = EncodingCatalog.presetForCode(settings.format, settings.presetCode)
     val activeIndex = presets.indexOfFirst { it.code == activePreset.code }.coerceAtLeast(0)
@@ -334,111 +520,106 @@ private fun EncodingSettingsCard(
     val bitrateExplanation = EncodingCatalog.explainBitrate(settings, refChannels)
     var showBitrateGuide by remember { mutableStateOf(false) }
 
-    Card(
-        colors = CardDefaults.cardColors(containerColor = SonusColors.Surface),
-        border = BorderStroke(1.dp, SonusColors.Border),
-        shape = RoundedCornerShape(16.dp),
+    val chevronRotation by animateFloatAsState(
+        targetValue = if (showBitrateGuide) 180f else 0f,
+        animationSpec = SonusMotion.RotationExpressive,
+        label = "bitrate_guide_chevron"
+    )
+
+    Surface(
+        color = colors.surfaceContainerLow,
+        shape = RoundedCornerShape(28.dp),
         modifier = Modifier.fillMaxWidth()
     ) {
-        Column(modifier = Modifier.padding(16.dp)) {
+        Column(modifier = Modifier.padding(18.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        imageVector = Icons.Default.Tune,
-                        contentDescription = null,
-                        tint = SonusColors.InkMuted,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
+                    Surface(
+                        color = colors.secondaryContainer,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.size(34.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Rounded.Tune,
+                                contentDescription = null,
+                                tint = colors.onSecondaryContainer,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.width(10.dp))
                     Text(
-                        text = "Encoding Settings",
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = SonusColors.Ink
+                        text = "Encoding Studio",
+                        style = MaterialTheme.typography.titleLarge,
+                        color = colors.onSurface
                     )
                 }
-                TextButton(onClick = onReset, enabled = !disabled) {
+                TextButton(
+                    onClick = onReset,
+                    enabled = !disabled,
+                    shape = CircleShape
+                ) {
                     Icon(
-                        imageVector = Icons.Default.Refresh,
+                        imageVector = Icons.Rounded.Refresh,
                         contentDescription = "Reset settings",
-                        modifier = Modifier.size(15.dp)
+                        modifier = Modifier.size(16.dp)
                     )
                     Spacer(modifier = Modifier.width(4.dp))
-                    Text("Reset", fontSize = 12.sp)
+                    Text("Reset", style = MaterialTheme.typography.labelMedium)
                 }
             }
 
-            Spacer(modifier = Modifier.height(10.dp))
+            Spacer(modifier = Modifier.height(14.dp))
 
-            // Target Format Toggle
-            Text("Target Format", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = SonusColors.Ink)
-            Spacer(modifier = Modifier.height(6.dp))
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(SonusColors.SurfaceMuted)
-                    .padding(4.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                TargetFormat.entries.forEach { fmt ->
-                    val selected = settings.format == fmt
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(if (selected) SonusColors.Surface else Color.Transparent)
-                            .clickable(enabled = !disabled) { onSelectFormat(fmt) }
-                            .padding(vertical = 10.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = fmt.shortLabel,
-                            fontSize = 12.sp,
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                            color = if (selected) SonusColors.Ink else SonusColors.InkMuted
-                        )
-                    }
-                }
-            }
-            Spacer(modifier = Modifier.height(6.dp))
+            // Material 3 Expressive Connected Button Group for Target Format
+            Text(
+                text = "Target Codec",
+                style = MaterialTheme.typography.titleSmall,
+                color = colors.onSurface
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            ExpressiveConnectedGroup(
+                items = TargetFormat.entries,
+                selectedIndex = TargetFormat.entries.indexOf(settings.format).coerceAtLeast(0),
+                labelFor = { it.shortLabel },
+                enabled = !disabled,
+                onSelect = onSelectFormat
+            )
+            Spacer(modifier = Modifier.height(8.dp))
             Text(
                 text = settings.format.description,
-                fontSize = 12.sp,
-                color = SonusColors.InkMuted
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.onSurfaceVariant
             )
 
-            HorizontalDivider(
-                modifier = Modifier.padding(vertical = 14.dp),
-                color = SonusColors.Border
-            )
+            Spacer(modifier = Modifier.height(18.dp))
 
-            // Target Bitrate (manual input + slider + preset buttons)
+            // Target Bitrate Section (manual pill input + tactile slider + morphing presets)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column {
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = "Target Bitrate",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = SonusColors.Ink
+                        style = MaterialTheme.typography.titleSmall,
+                        color = colors.onSurface
                     )
+                    Spacer(modifier = Modifier.height(2.dp))
                     Text(
                         text = if (settings.format == TargetFormat.OPUS) {
                             "libopus 1.6.1 VBR ($minKbps–$maxKbps kbps)"
                         } else {
                             "Preset ${activePreset.code.uppercase(Locale.US)} ($minKbps–$maxKbps kbps)"
                         },
-                        fontSize = 11.sp,
-                        fontFamily = FontFamily.Monospace,
-                        color = SonusColors.InkMuted
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.onSurfaceVariant
                     )
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -447,18 +628,29 @@ private fun EncodingSettingsCard(
                         onValueChange = onBitrateTextChanged,
                         enabled = !disabled,
                         singleLine = true,
+                        shape = RoundedCornerShape(18.dp),
+                        textStyle = MaterialTheme.typography.labelLarge.copy(
+                            fontFamily = FontFamily.Monospace
+                        ),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedContainerColor = colors.surfaceContainerLowest,
+                            unfocusedContainerColor = colors.surfaceContainerLowest,
+                            focusedBorderColor = colors.primary,
+                            unfocusedBorderColor = colors.outlineVariant
+                        ),
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        modifier = Modifier.width(88.dp)
+                        modifier = Modifier.width(92.dp)
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
                         text = "kbps",
-                        fontSize = 12.sp,
-                        fontFamily = FontFamily.Monospace,
-                        color = SonusColors.InkMuted
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.onSurfaceVariant
                     )
                 }
             }
+
+            Spacer(modifier = Modifier.height(6.dp))
 
             Slider(
                 value = activeIndex.toFloat(),
@@ -470,50 +662,54 @@ private fun EncodingSettingsCard(
                 steps = (presets.size - 2).coerceAtLeast(0),
                 enabled = !disabled,
                 colors = SliderDefaults.colors(
-                    thumbColor = SonusColors.Accent,
-                    activeTrackColor = SonusColors.Accent,
-                    inactiveTrackColor = SonusColors.Border
+                    thumbColor = colors.primary,
+                    activeTrackColor = colors.primary,
+                    inactiveTrackColor = colors.surfaceContainerHighest,
+                    activeTickColor = colors.onPrimary.copy(alpha = 0.6f),
+                    inactiveTickColor = colors.onSurfaceVariant.copy(alpha = 0.35f)
                 )
             )
 
             FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 presets.forEach { preset ->
                     val selected = settings.customBitrateKbps == null && preset.code == activePreset.code
                     val eff = EncodingCatalog.effectiveBitrateKbps(preset.stereoKbps, refChannels, settings.format)
-                    SelectableOptionTile(
+                    ExpressiveMorphTile(
                         label = "${eff}k",
                         selected = selected,
                         enabled = !disabled,
+                        usePrimaryFill = true,
                         onClick = { onSelectPreset(preset.code) }
                     )
                 }
             }
 
-            Spacer(modifier = Modifier.height(10.dp))
+            Spacer(modifier = Modifier.height(14.dp))
 
-            // Server-app-style Bitrate Explanation & Expandable Bitrate Guide
+            // Expressive Bitrate Explanation & Spring-Expandable Bitrate Guide
             Surface(
-                color = SonusColors.Canvas,
-                shape = RoundedCornerShape(10.dp),
-                border = BorderStroke(1.dp, SonusColors.Border),
+                color = colors.surfaceContainer,
+                shape = RoundedCornerShape(20.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Column(modifier = Modifier.padding(10.dp)) {
+                Column(modifier = Modifier.padding(14.dp)) {
                     Text(
                         text = bitrateExplanation,
-                        fontSize = 12.sp,
-                        color = SonusColors.Ink,
-                        fontWeight = FontWeight.Medium
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium,
+                        color = colors.onSurface
                     )
-                    Spacer(modifier = Modifier.height(6.dp))
+                    Spacer(modifier = Modifier.height(8.dp))
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .clip(CircleShape)
+                            .background(colors.secondaryContainer.copy(alpha = 0.7f))
                             .clickable { showBitrateGuide = !showBitrateGuide }
-                            .padding(vertical = 2.dp),
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -521,49 +717,62 @@ private fun EncodingSettingsCard(
                             text = if (showBitrateGuide) {
                                 "Hide ${settings.format.shortLabel} Bitrate Guide"
                             } else {
-                                "View all ${settings.format.shortLabel} bitrate explanations"
+                                "Explore all ${settings.format.shortLabel} bitrate tiers"
                             },
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = SonusColors.Accent
+                            style = MaterialTheme.typography.labelMedium,
+                            color = colors.onSecondaryContainer
                         )
                         Icon(
-                            imageVector = if (showBitrateGuide) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                            imageVector = Icons.Rounded.ExpandMore,
                             contentDescription = null,
-                            tint = SonusColors.Accent,
-                            modifier = Modifier.size(16.dp)
+                            tint = colors.onSecondaryContainer,
+                            modifier = Modifier
+                                .size(18.dp)
+                                .graphicsLayer { rotationZ = chevronRotation }
                         )
                     }
 
-                    if (showBitrateGuide) {
-                        Spacer(modifier = Modifier.height(6.dp))
-                        HorizontalDivider(color = SonusColors.Border)
-                        Spacer(modifier = Modifier.height(6.dp))
-                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    AnimatedVisibility(
+                        visible = showBitrateGuide,
+                        enter = expandVertically(animationSpec = SonusMotion.ExpandExpressive) + fadeIn(),
+                        exit = shrinkVertically(animationSpec = SonusMotion.ExpandExpressive) + fadeOut()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(top = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
                             presets.forEach { preset ->
                                 val isCurrent = settings.customBitrateKbps == null && preset.code == activePreset.code
-                                val eff = EncodingCatalog.effectiveBitrateKbps(preset.stereoKbps, refChannels, settings.format)
+                                val eff = EncodingCatalog.effectiveBitrateKbps(
+                                    preset.stereoKbps,
+                                    refChannels,
+                                    settings.format
+                                )
+                                val rowBg by animateColorAsState(
+                                    targetValue = if (isCurrent) colors.primaryContainer else Color.Transparent,
+                                    animationSpec = SonusMotion.ColorExpressive,
+                                    label = "guide_row_bg"
+                                )
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .background(if (isCurrent) SonusColors.AccentSoft else Color.Transparent)
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(rowBg)
                                         .clickable(enabled = !disabled) { onSelectPreset(preset.code) }
-                                        .padding(horizontal = 6.dp, vertical = 5.dp),
+                                        .padding(horizontal = 10.dp, vertical = 8.dp),
                                     verticalAlignment = Alignment.Top
                                 ) {
                                     Text(
                                         text = "${eff}k",
-                                        fontSize = 11.sp,
-                                        fontFamily = FontFamily.Monospace,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = if (isCurrent) SonusColors.Accent else SonusColors.Ink,
-                                        modifier = Modifier.width(42.dp)
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (isCurrent) colors.onPrimaryContainer else colors.primary,
+                                        modifier = Modifier.width(44.dp)
                                     )
                                     Text(
                                         text = preset.profileNote,
-                                        fontSize = 11.sp,
-                                        color = if (isCurrent) SonusColors.Ink else SonusColors.InkMuted,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = if (isCurrent) colors.onPrimaryContainer else colors.onSurfaceVariant,
                                         modifier = Modifier.weight(1f)
                                     )
                                 }
@@ -573,17 +782,18 @@ private fun EncodingSettingsCard(
                 }
             }
 
-            HorizontalDivider(
-                modifier = Modifier.padding(vertical = 14.dp),
-                color = SonusColors.Border
-            )
+            Spacer(modifier = Modifier.height(18.dp))
 
             // Sample Rate
-            Text("Sample Rate", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = SonusColors.Ink)
-            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = "Sample Rate",
+                style = MaterialTheme.typography.titleSmall,
+                color = colors.onSurface
+            )
+            Spacer(modifier = Modifier.height(8.dp))
             FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 allowedSampleRates.forEach { opt ->
                     val label = if (opt == SampleRateOption.AUTO && settings.format == TargetFormat.OPUS) {
@@ -593,92 +803,257 @@ private fun EncodingSettingsCard(
                     } else {
                         opt.label
                     }
-                    SelectableOptionTile(
+                    ExpressiveMorphTile(
                         label = label,
                         selected = settings.sampleRate == opt,
                         enabled = !disabled,
+                        usePrimaryFill = false,
                         onClick = { onSelectSampleRate(opt) }
                     )
                 }
             }
 
-            Spacer(modifier = Modifier.height(12.dp))
+            Spacer(modifier = Modifier.height(16.dp))
 
             // Channel Configuration
-            Text("Channel Configuration", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = SonusColors.Ink)
-            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = "Channel Configuration",
+                style = MaterialTheme.typography.titleSmall,
+                color = colors.onSurface
+            )
+            Spacer(modifier = Modifier.height(8.dp))
             FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 ChannelOption.entries.forEach { opt ->
-                    SelectableOptionTile(
+                    ExpressiveMorphTile(
                         label = opt.label,
                         selected = settings.channels == opt,
                         enabled = !disabled,
+                        usePrimaryFill = false,
                         onClick = { onSelectChannels(opt) }
                     )
                 }
             }
 
-            Spacer(modifier = Modifier.height(12.dp))
+            Spacer(modifier = Modifier.height(16.dp))
 
-            // Output Container
-            Text("Output Container", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = SonusColors.Ink)
-            Spacer(modifier = Modifier.height(6.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                allowedContainers.forEach { container ->
-                    SelectableOptionTile(
-                        label = ".${container.extension.uppercase(Locale.US)}",
-                        selected = settings.container == container,
-                        enabled = !disabled,
-                        onClick = { onSelectContainer(container) }
+            // Output Container (Connected Group)
+            Text(
+                text = "Output Container",
+                style = MaterialTheme.typography.titleSmall,
+                color = colors.onSurface
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            ExpressiveConnectedGroup(
+                items = allowedContainers,
+                selectedIndex = allowedContainers.indexOf(settings.container).coerceAtLeast(0),
+                labelFor = { ".${it.extension.uppercase(Locale.US)}" },
+                enabled = !disabled,
+                onSelect = onSelectContainer
+            )
+
+            Spacer(modifier = Modifier.height(16.dp))
+
+            // Expressive Output Specification Tonal Strip
+            Surface(
+                color = colors.tertiaryContainer.copy(alpha = 0.55f),
+                shape = RoundedCornerShape(20.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    SpecReadoutRow(
+                        label = "Codec ID",
+                        value = if (settings.format == TargetFormat.OPUS) {
+                            "opus (libopus 1.6.1)"
+                        } else {
+                            "mp4a.40.42 (AOT 42)"
+                        }
+                    )
+                    HorizontalDivider(color = colors.onTertiaryContainer.copy(alpha = 0.12f))
+                    SpecReadoutRow(
+                        label = "Effective Target",
+                        value = if (settings.format == TargetFormat.OPUS) {
+                            "$effectiveTargetKbps kbps · VBR C10"
+                        } else {
+                            "$effectiveTargetKbps kbps · Preset ${activePreset.code.uppercase(Locale.US)}"
+                        }
+                    )
+                    HorizontalDivider(color = colors.onTertiaryContainer.copy(alpha = 0.12f))
+                    SpecReadoutRow(
+                        label = "Resampling",
+                        value = "${
+                            if (settings.sampleRate == SampleRateOption.AUTO && settings.format == TargetFormat.OPUS) {
+                                "Auto (48 kHz)"
+                            } else if (settings.sampleRate == SampleRateOption.AUTO) {
+                                "Match Source"
+                            } else {
+                                settings.sampleRate.label
+                            }
+                        } · ${settings.channels.label}"
                     )
                 }
             }
+        }
+    }
+}
 
-            HorizontalDivider(
-                modifier = Modifier.padding(vertical = 14.dp),
-                color = SonusColors.Border
+/**
+ * Material 3 Expressive Connected Button Group: outer edges use generous pill radii,
+ * inner edges use tight 6.dp seams, and the active item spring-morphs into a full pill.
+ */
+@Composable
+private fun <T> ExpressiveConnectedGroup(
+    items: List<T>,
+    selectedIndex: Int,
+    labelFor: (T) -> String,
+    enabled: Boolean,
+    onSelect: (T) -> Unit
+) {
+    val colors = MaterialTheme.colorScheme
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        items.forEachIndexed { index, item ->
+            val selected = index == selectedIndex
+            val isFirst = index == 0
+            val isLast = index == items.lastIndex
+
+            val startRadius by animateDpAsState(
+                targetValue = if (selected || isFirst) 24.dp else 6.dp,
+                animationSpec = SonusMotion.SpatialExpressive,
+                label = "connected_start_$index"
+            )
+            val endRadius by animateDpAsState(
+                targetValue = if (selected || isLast) 24.dp else 6.dp,
+                animationSpec = SonusMotion.SpatialExpressive,
+                label = "connected_end_$index"
+            )
+            val containerColor by animateColorAsState(
+                targetValue = if (selected) colors.primary else colors.surfaceContainerHighest,
+                animationSpec = SonusMotion.ColorExpressive,
+                label = "connected_bg_$index"
+            )
+            val contentColor by animateColorAsState(
+                targetValue = if (selected) colors.onPrimary else colors.onSurface,
+                animationSpec = SonusMotion.ColorExpressive,
+                label = "connected_fg_$index"
             )
 
-            // Output Specification Readout (matching web app SettingsPanel)
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                SpecReadoutRow(
-                    label = "Codec ID",
-                    value = if (settings.format == TargetFormat.OPUS) {
-                        "opus (libopus 1.6.1)"
-                    } else {
-                        "mp4a.40.42 (AOT 42)"
+            val shape = RoundedCornerShape(
+                topStart = startRadius,
+                bottomStart = startRadius,
+                topEnd = endRadius,
+                bottomEnd = endRadius
+            )
+
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(shape)
+                    .background(containerColor)
+                    .clickable(enabled = enabled) { onSelect(item) }
+                    .padding(vertical = 12.dp, horizontal = 8.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center
+                ) {
+                    if (selected) {
+                        Icon(
+                            imageVector = Icons.Rounded.Check,
+                            contentDescription = null,
+                            tint = contentColor,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(modifier = Modifier.width(5.dp))
                     }
-                )
-                SpecReadoutRow(
-                    label = "Effective Target",
-                    value = if (settings.format == TargetFormat.OPUS) {
-                        "$effectiveTargetKbps kbps · VBR C10"
-                    } else {
-                        "$effectiveTargetKbps kbps · Preset ${activePreset.code.uppercase(Locale.US)}"
-                    }
-                )
-                SpecReadoutRow(
-                    label = "Resampling",
-                    value = "${
-                        if (settings.sampleRate == SampleRateOption.AUTO && settings.format == TargetFormat.OPUS) {
-                            "Auto (48 kHz)"
-                        } else if (settings.sampleRate == SampleRateOption.AUTO) {
-                            "Match Source"
-                        } else {
-                            settings.sampleRate.label
-                        }
-                    } · ${settings.channels.label}"
-                )
+                    Text(
+                        text = labelFor(item),
+                        style = MaterialTheme.typography.labelLarge,
+                        fontSize = 13.sp,
+                        color = contentColor,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
+        }
+    }
+}
+
+/**
+ * Material 3 Expressive Morphing Selection Tile: smoothly morphs corner radius
+ * from 14.dp rounded rectangle to 24.dp pill via spring physics when selected.
+ */
+@Composable
+private fun ExpressiveMorphTile(
+    label: String,
+    selected: Boolean,
+    enabled: Boolean,
+    usePrimaryFill: Boolean,
+    onClick: () -> Unit
+) {
+    val colors = MaterialTheme.colorScheme
+    val cornerRadius by animateDpAsState(
+        targetValue = if (selected) 24.dp else 14.dp,
+        animationSpec = SonusMotion.SpatialFast,
+        label = "morph_tile_radius"
+    )
+    val bgColor by animateColorAsState(
+        targetValue = when {
+            selected && usePrimaryFill -> colors.primary
+            selected -> colors.secondaryContainer
+            else -> colors.surfaceContainerHighest
+        },
+        animationSpec = SonusMotion.ColorExpressive,
+        label = "morph_tile_bg"
+    )
+    val fgColor by animateColorAsState(
+        targetValue = when {
+            selected && usePrimaryFill -> colors.onPrimary
+            selected -> colors.onSecondaryContainer
+            else -> colors.onSurface
+        },
+        animationSpec = SonusMotion.ColorExpressive,
+        label = "morph_tile_fg"
+    )
+
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(cornerRadius))
+            .background(bgColor)
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 9.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            if (selected) {
+                Icon(
+                    imageVector = Icons.Rounded.Check,
+                    contentDescription = null,
+                    tint = fgColor,
+                    modifier = Modifier.size(14.dp)
+                )
+                Spacer(modifier = Modifier.width(5.dp))
+            }
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                color = fgColor
+            )
         }
     }
 }
 
 @Composable
 private fun SpecReadoutRow(label: String, value: String) {
+    val colors = MaterialTheme.colorScheme
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -686,43 +1061,14 @@ private fun SpecReadoutRow(label: String, value: String) {
     ) {
         Text(
             text = label,
-            fontSize = 11.sp,
-            color = SonusColors.InkMuted
+            style = MaterialTheme.typography.bodySmall,
+            color = colors.onTertiaryContainer.copy(alpha = 0.8f)
         )
         Text(
             text = value,
-            fontSize = 11.sp,
-            fontFamily = FontFamily.Monospace,
-            fontWeight = FontWeight.Medium,
-            color = SonusColors.Ink
-        )
-    }
-}
-
-@Composable
-private fun SelectableOptionTile(
-    label: String,
-    selected: Boolean,
-    enabled: Boolean,
-    onClick: () -> Unit
-) {
-    Box(
-        modifier = Modifier
-            .clip(RoundedCornerShape(8.dp))
-            .background(if (selected) SonusColors.AccentSoft else SonusColors.Surface)
-            .border(
-                width = 1.dp,
-                color = if (selected) SonusColors.Accent else SonusColors.Border,
-                shape = RoundedCornerShape(8.dp)
-            )
-            .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 7.dp)
-    ) {
-        Text(
-            text = label,
-            fontSize = 12.sp,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-            color = if (selected) SonusColors.Accent else SonusColors.Ink
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.SemiBold,
+            color = colors.onTertiaryContainer
         )
     }
 }
@@ -736,13 +1082,15 @@ private fun QueueItemCard(
     onSave: () -> Unit,
     onShare: () -> Unit
 ) {
-    Card(
-        colors = CardDefaults.cardColors(containerColor = SonusColors.Surface),
-        border = BorderStroke(1.dp, SonusColors.Border),
-        shape = RoundedCornerShape(14.dp),
+    val colors = MaterialTheme.colorScheme
+    val semantic = LocalSonusSemanticColors.current
+
+    Surface(
+        color = colors.surfaceContainerLow,
+        shape = RoundedCornerShape(26.dp),
         modifier = Modifier.fillMaxWidth()
     ) {
-        Column(modifier = Modifier.padding(14.dp)) {
+        Column(modifier = Modifier.padding(16.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -751,28 +1099,39 @@ private fun QueueItemCard(
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = item.displayName,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = SonusColors.Ink,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = colors.onSurface,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
+                    Spacer(modifier = Modifier.height(3.dp))
                     Text(
-                        text = "${formatBytes(item.sizeBytes)} • ${item.stageLabel}",
-                        fontSize = 12.sp,
-                        fontFamily = FontFamily.Monospace,
-                        color = SonusColors.InkMuted
+                        text = "${formatBytes(item.sizeBytes)} · ${item.stageLabel}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
-                IconButton(onClick = onRemove, enabled = !disabled) {
+                Spacer(modifier = Modifier.width(8.dp))
+                FilledTonalIconButton(
+                    onClick = onRemove,
+                    enabled = !disabled,
+                    colors = IconButtonDefaults.filledTonalIconButtonColors(
+                        containerColor = colors.surfaceContainerHighest,
+                        contentColor = colors.onSurfaceVariant
+                    ),
+                    modifier = Modifier.size(36.dp)
+                ) {
                     Icon(
-                        imageVector = Icons.Default.DeleteOutline,
+                        imageVector = Icons.Rounded.DeleteOutline,
                         contentDescription = "Remove ${item.displayName}",
-                        tint = SonusColors.InkMuted
+                        modifier = Modifier.size(18.dp)
                     )
                 }
             }
 
+            // Live Moving Material 3 Expressive Wavy Progress Bars (Decoding + Encoding)
             if (item.status == JobStatus.PROCESSING) {
                 val formatName = item.activeFormatLabel ?: "Audio"
                 val decodeDone = item.decodePercent >= 100 ||
@@ -781,16 +1140,15 @@ private fun QueueItemCard(
                 val encodeDone = item.encodePercent >= 100 ||
                     item.phase == ConversionPhase.INSPECTING
 
-                Spacer(modifier = Modifier.height(10.dp))
+                Spacer(modifier = Modifier.height(12.dp))
                 Surface(
-                    color = SonusColors.Canvas,
-                    shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.dp, SonusColors.Border),
+                    color = colors.surfaceContainer,
+                    shape = RoundedCornerShape(20.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(
-                        modifier = Modifier.padding(10.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         StageProgressRow(
                             label = if (decodeDone) "Decoded PCM" else "Decoding Audio",
@@ -800,7 +1158,7 @@ private fun QueueItemCard(
                         )
                         StageProgressRow(
                             label = when {
-                                item.phase == ConversionPhase.DECODING -> "Encoding $formatName (Waiting...)"
+                                item.phase == ConversionPhase.DECODING -> "Encoding $formatName (Queued)"
                                 item.phase == ConversionPhase.INSPECTING -> "Verifying Bitstream"
                                 else -> "Encoding $formatName"
                             },
@@ -813,45 +1171,53 @@ private fun QueueItemCard(
             }
 
             if (item.status == JobStatus.ERROR && item.errorMessage != null) {
-                Spacer(modifier = Modifier.height(8.dp))
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(SonusColors.ErrorSoft)
-                        .padding(10.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                Spacer(modifier = Modifier.height(10.dp))
+                Surface(
+                    color = colors.errorContainer,
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Icon(
-                        imageVector = Icons.Default.ErrorOutline,
-                        contentDescription = null,
-                        tint = SonusColors.Error,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = item.errorMessage,
-                        fontSize = 12.sp,
-                        color = SonusColors.Error
-                    )
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ErrorOutline,
+                            contentDescription = null,
+                            tint = colors.onErrorContainer,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = item.errorMessage,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.onErrorContainer
+                        )
+                    }
                 }
             }
 
             if (item.status == JobStatus.READY || item.status == JobStatus.ERROR) {
-                Spacer(modifier = Modifier.height(10.dp))
+                Spacer(modifier = Modifier.height(12.dp))
                 Button(
                     onClick = onConvert,
                     enabled = !disabled,
+                    shape = CircleShape,
+                    contentPadding = PaddingValues(horizontal = 18.dp, vertical = 10.dp),
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = SonusColors.Accent,
-                        contentColor = Color.White
-                    ),
-                    shape = RoundedCornerShape(8.dp)
+                        containerColor = colors.primary,
+                        contentColor = colors.onPrimary
+                    )
                 ) {
+                    Icon(
+                        imageVector = Icons.Rounded.PlayArrow,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
                     Text(
-                        text = if (item.status == JobStatus.ERROR) "Retry Conversion" else "Convert",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold
+                        text = if (item.status == JobStatus.ERROR) "Retry Conversion" else "Convert Track",
+                        style = MaterialTheme.typography.labelLarge
                     )
                 }
             }
@@ -865,32 +1231,55 @@ private fun QueueItemCard(
                     0
                 }
 
-                Spacer(modifier = Modifier.height(10.dp))
+                Spacer(modifier = Modifier.height(12.dp))
                 Surface(
-                    color = SonusColors.Canvas,
-                    shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.dp, SonusColors.Border),
+                    color = colors.surfaceContainer,
+                    shape = RoundedCornerShape(20.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(
-                        modifier = Modifier.padding(10.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(
-                                imageVector = Icons.Default.CheckCircle,
-                                contentDescription = null,
-                                tint = SonusColors.Success,
-                                modifier = Modifier.size(15.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = "${out.outputFilename} (${formatBytes(out.outputSizeBytes)}, ${if (savingsPct >= 0) "-$savingsPct%" else "+${-savingsPct}%"})",
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = SonusColors.Ink
-                            )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.CheckCircle,
+                                    contentDescription = null,
+                                    tint = semantic.success,
+                                    modifier = Modifier.size(17.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = out.outputFilename,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = colors.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Surface(
+                                color = semantic.successContainer,
+                                shape = CircleShape
+                            ) {
+                                Text(
+                                    text = "${formatBytes(out.outputSizeBytes)} · ${if (savingsPct >= 0) "-$savingsPct%" else "+${-savingsPct}%"}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = semantic.onSuccessContainer,
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp)
+                                )
+                            }
                         }
+
                         Text(
                             text = buildString {
                                 append("Codec: ${out.inspection.codecString}")
@@ -899,12 +1288,12 @@ private fun QueueItemCard(
                                 } else if (out.inspection.isOpusVerified) {
                                     append(" (${out.inspection.opusVendor ?: "libopus 1.6.1"} verified)")
                                 }
-                                append(" • ${out.resolvedSampleRateHz / 1000.0} kHz • ${out.resolvedChannels}ch")
+                                append(" · ${out.resolvedSampleRateHz / 1000.0} kHz · ${out.resolvedChannels}ch")
                             },
-                            fontSize = 11.sp,
-                            fontFamily = FontFamily.Monospace,
-                            color = SonusColors.InkMuted
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.onSurfaceVariant
                         )
+
                         val metrics = buildList {
                             out.exhaleStats.averageBitrateKbps?.let {
                                 add(String.format(Locale.US, "Avg %.1f kbps", it))
@@ -918,49 +1307,55 @@ private fun QueueItemCard(
                         }
                         if (metrics.isNotEmpty()) {
                             Text(
-                                text = metrics.joinToString(" • "),
-                                fontSize = 11.sp,
-                                fontFamily = FontFamily.Monospace,
-                                color = SonusColors.InkMuted
+                                text = metrics.joinToString(" · "),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.onSurfaceVariant
                             )
                         }
                     }
                 }
 
-                Spacer(modifier = Modifier.height(10.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Spacer(modifier = Modifier.height(12.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     Button(
                         onClick = onSave,
+                        shape = CircleShape,
+                        contentPadding = PaddingValues(horizontal = 18.dp, vertical = 10.dp),
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = SonusColors.Ink,
-                            contentColor = Color.White
-                        ),
-                        shape = RoundedCornerShape(8.dp)
+                            containerColor = colors.primary,
+                            contentColor = colors.onPrimary
+                        )
                     ) {
                         Icon(
-                            imageVector = Icons.Default.SaveAlt,
+                            imageVector = Icons.Rounded.SaveAlt,
                             contentDescription = "Save to Music",
                             modifier = Modifier.size(16.dp)
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
                             text = if (item.savedLocation != null) "Saved" else "Save to Music",
-                            fontSize = 12.sp
+                            style = MaterialTheme.typography.labelLarge
                         )
                     }
-                    OutlinedButton(
+                    FilledTonalButton(
                         onClick = onShare,
-                        border = BorderStroke(1.dp, SonusColors.Border),
-                        shape = RoundedCornerShape(8.dp)
+                        shape = CircleShape,
+                        contentPadding = PaddingValues(horizontal = 18.dp, vertical = 10.dp),
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = colors.secondaryContainer,
+                            contentColor = colors.onSecondaryContainer
+                        )
                     ) {
                         Icon(
-                            imageVector = Icons.Default.Share,
+                            imageVector = Icons.Rounded.Share,
                             contentDescription = "Share file",
-                            tint = SonusColors.Ink,
                             modifier = Modifier.size(16.dp)
                         )
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("Share", fontSize = 12.sp, color = SonusColors.Ink)
+                        Text(
+                            text = "Share",
+                            style = MaterialTheme.typography.labelLarge
+                        )
                     }
                 }
             }
@@ -975,19 +1370,25 @@ private fun StageProgressRow(
     isActive: Boolean,
     isComplete: Boolean
 ) {
+    val colors = MaterialTheme.colorScheme
+    val semantic = LocalSonusSemanticColors.current
     val clamped = percent.coerceIn(0, 100)
     val animatedProgress by animateFloatAsState(
         targetValue = clamped / 100f,
-        animationSpec = tween(durationMillis = 120),
+        animationSpec = SonusMotion.ProgressSpring,
         label = "stage_progress_$label"
     )
-    val barColor = when {
-        isComplete -> SonusColors.Success
-        isActive -> SonusColors.Accent
-        else -> SonusColors.Border
-    }
+    val activeColor by animateColorAsState(
+        targetValue = when {
+            isComplete -> semantic.success
+            isActive -> colors.primary
+            else -> colors.outlineVariant
+        },
+        animationSpec = SonusMotion.ColorExpressive,
+        label = "stage_color_$label"
+    )
 
-    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -999,18 +1400,17 @@ private fun StageProgressRow(
             ) {
                 if (isComplete) {
                     Icon(
-                        imageVector = Icons.Default.CheckCircle,
+                        imageVector = Icons.Rounded.CheckCircle,
                         contentDescription = null,
-                        tint = SonusColors.Success,
-                        modifier = Modifier.size(13.dp)
+                        tint = semantic.success,
+                        modifier = Modifier.size(15.dp)
                     )
-                    Spacer(modifier = Modifier.width(5.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
                 }
                 Text(
                     text = label,
-                    fontSize = 11.sp,
-                    fontWeight = if (isActive || isComplete) FontWeight.SemiBold else FontWeight.Normal,
-                    color = if (isActive || isComplete) SonusColors.Ink else SonusColors.InkMuted,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (isActive || isComplete) colors.onSurface else colors.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -1018,25 +1418,130 @@ private fun StageProgressRow(
             Spacer(modifier = Modifier.width(8.dp))
             Text(
                 text = "$clamped%",
-                fontSize = 11.sp,
-                fontFamily = FontFamily.Monospace,
-                fontWeight = FontWeight.SemiBold,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.Bold,
                 color = when {
-                    isComplete -> SonusColors.Success
-                    isActive -> SonusColors.Accent
-                    else -> SonusColors.InkMuted
+                    isComplete -> semantic.success
+                    isActive -> colors.primary
+                    else -> colors.onSurfaceVariant
                 }
             )
         }
-        LinearProgressIndicator(
-            progress = { animatedProgress },
+        ExpressiveWavyProgressIndicator(
+            progress = animatedProgress,
+            isWaving = isActive && clamped in 1..99,
+            activeColor = activeColor,
+            trackColor = colors.surfaceContainerHighest,
             modifier = Modifier
                 .fillMaxWidth()
-                .height(6.dp)
-                .clip(RoundedCornerShape(3.dp)),
-            color = barColor,
-            trackColor = SonusColors.SurfaceMuted
+                .height(14.dp)
         )
+    }
+}
+
+/**
+ * Material 3 Expressive Wavy Linear Progress Indicator:
+ * Renders an animated sinusoidal active wave while encoding/decoding, smoothly
+ * flattens on completion, with M3 Expressive track gap and end stop-indicator dot.
+ */
+@Composable
+private fun ExpressiveWavyProgressIndicator(
+    progress: Float,
+    isWaving: Boolean,
+    activeColor: Color,
+    trackColor: Color,
+    modifier: Modifier = Modifier
+) {
+    val infiniteTransition = rememberInfiniteTransition(label = "expressive_wave")
+    val wavePhase by infiniteTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = (2.0 * PI).toFloat(),
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1050, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "wave_phase"
+    )
+    val waveAmplitudeFactor by animateFloatAsState(
+        targetValue = if (isWaving) 1f else 0f,
+        animationSpec = SonusMotion.ProgressSpring,
+        label = "wave_amplitude"
+    )
+
+    Canvas(modifier = modifier) {
+        val clamped = progress.coerceIn(0f, 1f)
+        val strokePx = 4.dp.toPx()
+        val halfStroke = strokePx / 2f
+        val centerY = size.height / 2f
+        val usableWidth = (size.width - strokePx).coerceAtLeast(1f)
+        val activeEndX = halfStroke + usableWidth * clamped
+        val gapPx = 7.dp.toPx()
+        val inactiveStartX = if (clamped > 0.005f) activeEndX + gapPx else halfStroke
+        val trackEndX = size.width - halfStroke
+
+        // 1. Inactive rounded track
+        if (inactiveStartX < trackEndX) {
+            drawLine(
+                color = trackColor,
+                start = Offset(inactiveStartX, centerY),
+                end = Offset(trackEndX, centerY),
+                strokeWidth = strokePx,
+                cap = StrokeCap.Round
+            )
+        }
+
+        // 2. M3 Expressive stop indicator dot at track end when incomplete
+        if (clamped < 0.985f) {
+            drawCircle(
+                color = activeColor,
+                radius = strokePx * 0.45f,
+                center = Offset(trackEndX, centerY)
+            )
+        }
+
+        // 3. Active sinusoidal wave (or crisp straight line at 100% / idle)
+        if (clamped > 0.005f) {
+            val amplitudePx = 2.8.dp.toPx() * waveAmplitudeFactor
+            val wavelengthPx = 22.dp.toPx()
+            if (amplitudePx < 0.15f) {
+                drawLine(
+                    color = activeColor,
+                    start = Offset(halfStroke, centerY),
+                    end = Offset(activeEndX, centerY),
+                    strokeWidth = strokePx,
+                    cap = StrokeCap.Round
+                )
+            } else {
+                val path = Path()
+                val stepPx = 2.5f
+                var x = halfStroke
+                var started = false
+                while (x <= activeEndX) {
+                    val angle = ((x - halfStroke) / wavelengthPx) * (2.0 * PI).toFloat() - wavePhase
+                    // Smooth taper near the leading edge so stroke cap stays clean
+                    val edgeDist = (activeEndX - x).coerceAtLeast(0f)
+                    val taper = (edgeDist / (wavelengthPx * 0.35f)).coerceIn(0f, 1f)
+                    val y = centerY + sin(angle.toDouble()).toFloat() * amplitudePx * taper
+                    if (!started) {
+                        path.moveTo(x, y)
+                        started = true
+                    } else {
+                        path.lineTo(x, y)
+                    }
+                    x += stepPx
+                }
+                path.lineTo(activeEndX, centerY)
+                drawPath(
+                    path = path,
+                    color = activeColor,
+                    style = Stroke(
+                        width = strokePx,
+                        cap = StrokeCap.Round,
+                        join = StrokeJoin.Round
+                    )
+                )
+            }
+        }
     }
 }
 
