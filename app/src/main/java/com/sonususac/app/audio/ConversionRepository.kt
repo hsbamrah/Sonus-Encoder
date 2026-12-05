@@ -26,6 +26,7 @@ data class ConversionOutput(
     val resolvedSampleRateHz: Int,
     val resolvedChannels: Int,
     val effectiveTargetKbps: Int,
+    val encoderEngineLabel: String,
     val exhaleStats: ExhaleStats,
     val inspection: Mp4InspectionSummary
 )
@@ -33,7 +34,7 @@ data class ConversionOutput(
 class ConversionRepository(private val context: Context) {
 
     fun queryFileInfo(uri: Uri): Pair<String, Long> {
-        var name = "audio_track"
+        var name = "media_track"
         var size = 0L
         context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
             val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
@@ -48,6 +49,21 @@ class ConversionRepository(private val context: Context) {
             }
         }
         return name to size
+    }
+
+    suspend fun inspectInputMediaInfo(
+        uri: Uri,
+        displayName: String,
+        sizeBytes: Long
+    ): MediaInfoReport = withContext(Dispatchers.IO) {
+        MediaInfoInspector.inspectUri(context, uri, displayName, sizeBytes)
+    }
+
+    suspend fun inspectOutputMediaInfo(
+        file: File,
+        displayName: String
+    ): MediaInfoReport = withContext(Dispatchers.IO) {
+        MediaInfoInspector.inspectFile(file, displayName)
     }
 
     suspend fun convertOnDevice(
@@ -72,7 +88,7 @@ class ConversionRepository(private val context: Context) {
             onProgress(
                 ConversionProgressUpdate(
                     phase = ConversionPhase.DECODING,
-                    stageLabel = "Decoding audio (0%)",
+                    stageLabel = "Decoding audio stream (0%)",
                     decodePercent = 0,
                     encodePercent = 0
                 )
@@ -85,12 +101,13 @@ class ConversionRepository(private val context: Context) {
                 sampleRateOption = settings.sampleRate,
                 channelOption = settings.channels,
                 targetFormat = settings.format,
+                xheAacEngine = settings.xheAacEngine,
                 inputSizeBytes = inputSizeBytes,
                 onProgressPercent = { decodePct ->
                     onProgress(
                         ConversionProgressUpdate(
                             phase = ConversionPhase.DECODING,
-                            stageLabel = "Decoding audio ($decodePct%)",
+                            stageLabel = "Decoding audio stream ($decodePct%)",
                             decodePercent = decodePct,
                             encodePercent = 0
                         )
@@ -103,49 +120,87 @@ class ConversionRepository(private val context: Context) {
                 decoded.targetChannels
             )
 
+            val useAndroidNativeXhe = EncodingCatalog.isAndroidNativeXheAac(settings)
+            val encodingLabel = when {
+                useAndroidNativeXhe -> "${settings.format.shortLabel} · Android Native"
+                settings.format == TargetFormat.XHE_AAC -> "${settings.format.shortLabel} · exhale"
+                else -> settings.format.shortLabel
+            }
+
             onProgress(
                 ConversionProgressUpdate(
                     phase = ConversionPhase.ENCODING,
-                    stageLabel = "Encoding ${settings.format.shortLabel} (0%)",
+                    stageLabel = "Encoding $encodingLabel (0%)",
                     decodePercent = 100,
                     encodePercent = 0
                 )
             )
 
-            val progressListener = com.sonususac.app.nativebridge.NativeProgressListener { encodePct ->
-                val clamped = encodePct.coerceIn(0, 100)
-                onProgress(
-                    ConversionProgressUpdate(
-                        phase = ConversionPhase.ENCODING,
-                        stageLabel = "Encoding ${settings.format.shortLabel} ($clamped%)",
-                        decodePercent = 100,
-                        encodePercent = clamped
-                    )
-                )
-            }
+            val stats: ExhaleStats
+            val engineLabel: String
 
-            val nativeRes = if (settings.format == TargetFormat.OPUS) {
-                SonusNativeEncoder.nativeEncodeOpusWav(
+            if (useAndroidNativeXhe) {
+                val androidRes = NativeAndroidXheAacEncoder.encodeWavToMp4(
+                    inputWavFile = tempWav,
+                    outputMp4File = outputFile,
                     bitrateKbps = effectiveKbps,
-                    inputWavPath = tempWav.absolutePath,
-                    outputOpusPath = outputFile.absolutePath,
-                    progressListener = progressListener
+                    onProgressPercent = { encodePct ->
+                        val clamped = encodePct.coerceIn(0, 100)
+                        onProgress(
+                            ConversionProgressUpdate(
+                                phase = ConversionPhase.ENCODING,
+                                stageLabel = "Encoding $encodingLabel ($clamped%)",
+                                decodePercent = 100,
+                                encodePercent = clamped
+                            )
+                        )
+                    }
                 )
+                stats = androidRes.stats
+                engineLabel = "Android MediaCodec (${androidRes.codecName})"
             } else {
-                SonusNativeEncoder.nativeEncodeWav(
-                    presetCode = settings.presetCode,
-                    inputWavPath = tempWav.absolutePath,
-                    outputMp4Path = outputFile.absolutePath,
-                    progressListener = progressListener
-                )
-            }
+                val progressListener = com.sonususac.app.nativebridge.NativeProgressListener { encodePct ->
+                    val clamped = encodePct.coerceIn(0, 100)
+                    onProgress(
+                        ConversionProgressUpdate(
+                            phase = ConversionPhase.ENCODING,
+                            stageLabel = "Encoding $encodingLabel ($clamped%)",
+                            decodePercent = 100,
+                            encodePercent = clamped
+                        )
+                    )
+                }
 
-            if (nativeRes.exitCode != 0 || !outputFile.exists() || outputFile.length() == 0L) {
-                val detail = nativeRes.log
-                    .replace(Regex("\\u001B\\[[0-9;]*m"), "")
-                    .trim()
-                    .ifBlank { "Native encoder exited with code ${nativeRes.exitCode}" }
-                throw IllegalStateException("Encoding failed: $detail")
+                val nativeRes = if (settings.format == TargetFormat.OPUS) {
+                    SonusNativeEncoder.nativeEncodeOpusWav(
+                        bitrateKbps = effectiveKbps,
+                        inputWavPath = tempWav.absolutePath,
+                        outputOpusPath = outputFile.absolutePath,
+                        progressListener = progressListener
+                    )
+                } else {
+                    SonusNativeEncoder.nativeEncodeWav(
+                        presetCode = settings.presetCode,
+                        inputWavPath = tempWav.absolutePath,
+                        outputMp4Path = outputFile.absolutePath,
+                        progressListener = progressListener
+                    )
+                }
+
+                if (nativeRes.exitCode != 0 || !outputFile.exists() || outputFile.length() == 0L) {
+                    val detail = nativeRes.log
+                        .replace(Regex("\\u001B\\[[0-9;]*m"), "")
+                        .trim()
+                        .ifBlank { "Native encoder exited with code ${nativeRes.exitCode}" }
+                    throw IllegalStateException("Encoding failed: $detail")
+                }
+
+                stats = EncodingCatalog.parseExhaleLog(nativeRes.log)
+                engineLabel = if (settings.format == TargetFormat.OPUS) {
+                    "libopus 1.6.1"
+                } else {
+                    "exhale v1.2.2"
+                }
             }
 
             onProgress(
@@ -156,7 +211,6 @@ class ConversionRepository(private val context: Context) {
                     encodePercent = 100
                 )
             )
-            val stats = EncodingCatalog.parseExhaleLog(nativeRes.log)
             val inspection = Mp4AtomInspector.inspect(outputFile)
 
             onProgress(
@@ -177,6 +231,7 @@ class ConversionRepository(private val context: Context) {
                 resolvedSampleRateHz = decoded.targetSampleRateHz,
                 resolvedChannels = decoded.targetChannels,
                 effectiveTargetKbps = effectiveKbps,
+                encoderEngineLabel = engineLabel,
                 exhaleStats = stats,
                 inspection = inspection
             )

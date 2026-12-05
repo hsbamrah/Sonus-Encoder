@@ -3,6 +3,7 @@ package com.sonususac.app.audio
 import android.content.Context
 import android.media.AudioFormat
 import android.media.MediaCodec
+import android.media.MediaCodecList
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
@@ -24,15 +25,124 @@ data class DecodedAudioMetadata(
     val targetSampleRateHz: Int,
     val targetChannels: Int,
     val durationMs: Long,
-    val mimeType: String
+    val mimeType: String,
+    val extractedFromVideo: Boolean = false
 )
 
 /**
- * Decodes MP3, FLAC, WAV, OGG, Opus, M4A, or AAC directly on-device using Android's
- * MediaExtractor + MediaCodec pipeline, resamples to a valid target sample rate
- * (24/32/44.1/48 kHz), remixes channels (1/2/6), and writes a 16-bit PCM WAV file.
+ * Decodes audio files AND audio streams embedded in video containers (MP4, MKV, WebM, MOV,
+ * M4V, MPEG-TS, AVI, 3GP) directly on-device via Android's MediaExtractor + MediaCodec pipeline.
+ *
+ * Supports MP3, FLAC (including 5-channel 5.0 and 24-bit/32-bit high-res FLAC), WAV/PCM, OGG,
+ * Opus, AAC/M4A, and Dolby streams (AC-3, E-AC-3, E-AC-3 JOC / Atmos fallback, and AC-4 when a
+ * platform/OEM Dolby decoder is available). Resamples and remixes channels (1 / 2 / 3 / 4 / 5.0 /
+ * 5.1 / 6.1 / 7.1 -> 1 / 2 / 6ch) into a 16-bit PCM WAV file for encoding.
  */
 object OnDeviceAudioDecoder {
+
+    // Defined inline for minSdk = 26 compatibility (official AudioFormat constants added in API 31)
+    private const val ENCODING_PCM_24BIT_PACKED = 21
+    private const val ENCODING_PCM_32BIT = 22
+
+    private const val MIME_AC3 = "audio/ac3"
+    private const val MIME_EAC3 = "audio/eac3"
+    private const val MIME_EAC3_JOC = "audio/eac3-joc"
+    private const val MIME_AC4 = "audio/ac4"
+    private const val MIME_TRUEHD = "audio/true-hd"
+
+    private data class CandidateAudioTrack(
+        val trackIndex: Int,
+        val format: MediaFormat,
+        val mime: String
+    )
+
+    private data class DecoderSelection(
+        val trackIndex: Int,
+        val format: MediaFormat,
+        val originalMime: String,
+        val decoderName: String?,
+        val decoderMime: String
+    )
+
+    private fun findDecoderNameForMime(mime: String): String? {
+        return try {
+            val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
+            val candidates = list.codecInfos.filter { info ->
+                !info.isEncoder && info.supportedTypes.any { it.equals(mime, ignoreCase = true) }
+            }
+            // Prefer platform/Dolby/Codec2 decoders deterministically
+            val preferred = candidates.sortedWith(
+                compareByDescending<android.media.MediaCodecInfo> {
+                    it.name.contains("dolby", ignoreCase = true)
+                }.thenByDescending {
+                    it.name.startsWith("c2.", ignoreCase = true)
+                }
+            ).firstOrNull()
+            preferred?.name
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun friendlyCodecName(mime: String): String = when (mime.lowercase()) {
+        MIME_AC3 -> "Dolby Digital (AC-3 / audio/ac3)"
+        MIME_EAC3 -> "Dolby Digital Plus (E-AC-3 / audio/eac3)"
+        MIME_EAC3_JOC -> "Dolby Digital Plus Atmos (E-AC-3 JOC / audio/eac3-joc)"
+        MIME_AC4 -> "Dolby AC-4 (audio/ac4)"
+        MIME_TRUEHD -> "Dolby TrueHD (audio/true-hd)"
+        "audio/flac" -> "FLAC (audio/flac)"
+        "audio/mp4a-latm" -> "AAC (audio/mp4a-latm)"
+        "audio/opus" -> "Opus (audio/opus)"
+        "audio/vorbis" -> "Vorbis (audio/vorbis)"
+        "audio/mpeg" -> "MP3 (audio/mpeg)"
+        else -> mime
+    }
+
+    private fun selectDecodableAudioTrack(tracks: List<CandidateAudioTrack>): DecoderSelection {
+        // First pass: find a track with a direct MediaCodec decoder (or E-AC-3 JOC -> E-AC-3 fallback)
+        for (track in tracks) {
+            val direct = findDecoderNameForMime(track.mime)
+            if (direct != null) {
+                return DecoderSelection(
+                    trackIndex = track.trackIndex,
+                    format = track.format,
+                    originalMime = track.mime,
+                    decoderName = direct,
+                    decoderMime = track.mime
+                )
+            }
+            if (track.mime.equals(MIME_EAC3_JOC, ignoreCase = true)) {
+                val eac3Fallback = findDecoderNameForMime(MIME_EAC3)
+                if (eac3Fallback != null) {
+                    track.format.setString(MediaFormat.KEY_MIME, MIME_EAC3)
+                    return DecoderSelection(
+                        trackIndex = track.trackIndex,
+                        format = track.format,
+                        originalMime = track.mime,
+                        decoderName = eac3Fallback,
+                        decoderMime = MIME_EAC3
+                    )
+                }
+            }
+        }
+
+        // Second pass: let MediaCodec.createDecoderByType try the first audio track
+        // (some OEM decoders only expose themselves through createDecoderByType)
+        val first = tracks.first()
+        val fallbackMime = if (first.mime.equals(MIME_EAC3_JOC, ignoreCase = true)) {
+            first.format.setString(MediaFormat.KEY_MIME, MIME_EAC3)
+            MIME_EAC3
+        } else {
+            first.mime
+        }
+        return DecoderSelection(
+            trackIndex = first.trackIndex,
+            format = first.format,
+            originalMime = first.mime,
+            decoderName = null,
+            decoderMime = fallbackMime
+        )
+    }
 
     private fun probeFallbackDurationUs(context: Context, uri: Uri): Long {
         val retriever = MediaMetadataRetriever()
@@ -57,6 +167,7 @@ object OnDeviceAudioDecoder {
         sampleRateOption: SampleRateOption,
         channelOption: ChannelOption,
         targetFormat: TargetFormat = TargetFormat.XHE_AAC,
+        xheAacEngine: XheAacEngine = XheAacEngine.EXHALE,
         inputSizeBytes: Long = 0L,
         onProgressPercent: (Int) -> Unit
     ): DecodedAudioMetadata {
@@ -67,26 +178,36 @@ object OnDeviceAudioDecoder {
             onProgressPercent(0)
             extractor.setDataSource(context, sourceUri, null)
 
-            var audioTrackIndex = -1
-            var inputFormat: MediaFormat? = null
+            var hasVideoTrack = false
+            val audioTracks = mutableListOf<CandidateAudioTrack>()
             for (i in 0 until extractor.trackCount) {
                 val fmt = extractor.getTrackFormat(i)
                 val mime = fmt.getString(MediaFormat.KEY_MIME) ?: continue
-                if (mime.startsWith("audio/")) {
-                    audioTrackIndex = i
-                    inputFormat = fmt
-                    break
+                if (mime.startsWith("video/", ignoreCase = true)) {
+                    hasVideoTrack = true
+                } else if (mime.startsWith("audio/", ignoreCase = true)) {
+                    audioTracks.add(CandidateAudioTrack(i, fmt, mime))
                 }
             }
 
-            if (audioTrackIndex < 0 || inputFormat == null) {
+            if (audioTracks.isEmpty()) {
                 throw IllegalArgumentException("No supported audio track found in the selected file.")
             }
 
-            extractor.selectTrack(audioTrackIndex)
-            val mime = inputFormat.getString(MediaFormat.KEY_MIME) ?: "audio/unknown"
-            var sourceSampleRate = inputFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-            var sourceChannels = inputFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+            val selection = selectDecodableAudioTrack(audioTracks)
+            val inputFormat = selection.format
+            extractor.selectTrack(selection.trackIndex)
+
+            var sourceSampleRate = if (inputFormat.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                inputFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceAtLeast(8000)
+            } else {
+                48000
+            }
+            var sourceChannels = if (inputFormat.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                inputFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
+            } else {
+                2
+            }
             var durationUs = if (inputFormat.containsKey(MediaFormat.KEY_DURATION)) {
                 inputFormat.getLong(MediaFormat.KEY_DURATION)
             } else {
@@ -101,10 +222,34 @@ object OnDeviceAudioDecoder {
                 pcmEncoding = inputFormat.getInteger(MediaFormat.KEY_PCM_ENCODING)
             }
 
-            var targetSampleRate = EncodingCatalog.snapSampleRate(sourceSampleRate, sampleRateOption, targetFormat)
-            var targetChannels = EncodingCatalog.resolveChannels(sourceChannels, channelOption)
+            var targetSampleRate = EncodingCatalog.snapSampleRate(
+                sourceHz = sourceSampleRate,
+                option = sampleRateOption,
+                format = targetFormat,
+                xheAacEngine = xheAacEngine
+            )
+            var targetChannels = EncodingCatalog.resolveChannels(
+                sourceChannels = sourceChannels,
+                option = channelOption,
+                format = targetFormat,
+                xheAacEngine = xheAacEngine
+            )
 
-            codec = MediaCodec.createDecoderByType(mime)
+            codec = try {
+                if (selection.decoderName != null) {
+                    MediaCodec.createByCodecName(selection.decoderName)
+                } else {
+                    MediaCodec.createDecoderByType(selection.decoderMime)
+                }
+            } catch (ex: Exception) {
+                val trackSummary = audioTracks.joinToString(", ") { friendlyCodecName(it.mime) }
+                throw IllegalStateException(
+                    "No on-device Android MediaCodec decoder is available for $trackSummary. " +
+                        "Dolby AC-4 / AC-3 / E-AC-3 decoding requires a device with built-in Dolby MediaCodec support.",
+                    ex
+                )
+            }
+
             codec.configure(inputFormat, null, null, 0)
             codec.start()
 
@@ -155,7 +300,7 @@ object OnDeviceAudioDecoder {
                                     if (durationUs > 0L && pts >= 0L) {
                                         val pct = ((pts.toDouble() / durationUs.toDouble()) * 99.0).toInt()
                                         reportDecodePct(pct)
-                                    } else if (inputSizeBytes > 0L) {
+                                    } else if (inputSizeBytes > 0L && !hasVideoTrack) {
                                         val pct = ((totalCompressedReadBytes.toDouble() / inputSizeBytes.toDouble()) * 98.0).toInt()
                                         reportDecodePct(pct)
                                     }
@@ -169,12 +314,22 @@ object OnDeviceAudioDecoder {
                         outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                             val fmt = codec.outputFormat
                             if (fmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
-                                sourceSampleRate = fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-                                targetSampleRate = EncodingCatalog.snapSampleRate(sourceSampleRate, sampleRateOption, targetFormat)
+                                sourceSampleRate = fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceAtLeast(8000)
+                                targetSampleRate = EncodingCatalog.snapSampleRate(
+                                    sourceHz = sourceSampleRate,
+                                    option = sampleRateOption,
+                                    format = targetFormat,
+                                    xheAacEngine = xheAacEngine
+                                )
                             }
                             if (fmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
-                                sourceChannels = fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
-                                targetChannels = EncodingCatalog.resolveChannels(sourceChannels, channelOption)
+                                sourceChannels = fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
+                                targetChannels = EncodingCatalog.resolveChannels(
+                                    sourceChannels = sourceChannels,
+                                    option = channelOption,
+                                    format = targetFormat,
+                                    xheAacEngine = xheAacEngine
+                                )
                                 if (previousFrame.size != targetChannels) {
                                     previousFrame = FloatArray(targetChannels)
                                     hasPreviousFrame = false
@@ -264,7 +419,8 @@ object OnDeviceAudioDecoder {
                 targetSampleRateHz = targetSampleRate,
                 targetChannels = targetChannels,
                 durationMs = computedDurationMs,
-                mimeType = mime
+                mimeType = selection.originalMime,
+                extractedFromVideo = hasVideoTrack
             )
         } finally {
             try {
@@ -288,9 +444,11 @@ object OnDeviceAudioDecoder {
         channels: Int,
         pcmEncoding: Int
     ): FloatArray {
+        val ch = max(1, channels)
         return when (pcmEncoding) {
             AudioFormat.ENCODING_PCM_FLOAT -> {
-                val sampleCount = byteCount / 4
+                val rawSamples = byteCount / 4
+                val sampleCount = rawSamples - (rawSamples % ch)
                 val out = FloatArray(sampleCount)
                 for (i in 0 until sampleCount) {
                     out[i] = buffer.float.coerceIn(-1f, 1f)
@@ -298,9 +456,34 @@ object OnDeviceAudioDecoder {
                 out
             }
 
+            ENCODING_PCM_24BIT_PACKED -> {
+                val rawSamples = byteCount / 3
+                val sampleCount = rawSamples - (rawSamples % ch)
+                val out = FloatArray(sampleCount)
+                for (i in 0 until sampleCount) {
+                    val b0 = buffer.get().toInt() and 0xFF
+                    val b1 = buffer.get().toInt() and 0xFF
+                    val b2 = buffer.get().toInt() // sign-extended top byte
+                    val signed24 = (b2 shl 16) or (b1 shl 8) or b0
+                    out[i] = (signed24 / 8388608f).coerceIn(-1f, 1f)
+                }
+                out
+            }
+
+            ENCODING_PCM_32BIT -> {
+                val rawSamples = byteCount / 4
+                val sampleCount = rawSamples - (rawSamples % ch)
+                val out = FloatArray(sampleCount)
+                for (i in 0 until sampleCount) {
+                    out[i] = (buffer.int / 2147483648.0).toFloat().coerceIn(-1f, 1f)
+                }
+                out
+            }
+
             AudioFormat.ENCODING_PCM_8BIT -> {
-                val out = FloatArray(byteCount)
-                for (i in 0 until byteCount) {
+                val sampleCount = byteCount - (byteCount % ch)
+                val out = FloatArray(sampleCount)
+                for (i in 0 until sampleCount) {
                     val unsigned = buffer.get().toInt() and 0xFF
                     out[i] = ((unsigned - 128) / 128f).coerceIn(-1f, 1f)
                 }
@@ -308,7 +491,8 @@ object OnDeviceAudioDecoder {
             }
 
             else -> {
-                val sampleCount = (byteCount / 2) - ((byteCount / 2) % max(1, channels))
+                val rawSamples = byteCount / 2
+                val sampleCount = rawSamples - (rawSamples % ch)
                 val out = FloatArray(sampleCount)
                 for (i in 0 until sampleCount) {
                     out[i] = (buffer.short / 32768f).coerceIn(-1f, 1f)
@@ -341,36 +525,151 @@ object OnDeviceAudioDecoder {
                 }
 
                 2 -> {
-                    if (srcChannels == 1) {
-                        val v = input[sBase]
-                        output[dBase] = v
-                        output[dBase + 1] = v
-                    } else if (srcChannels >= 6) {
-                        // ITU-R BS.775 5.1 -> Stereo downmix (L, R, C, LFE, Ls, Rs)
-                        val l = input[sBase]
-                        val r = input[sBase + 1]
-                        val c = input[sBase + 2] * 0.7071f
-                        val ls = input[sBase + 4] * 0.7071f
-                        val rs = input[sBase + 5] * 0.7071f
-                        output[dBase] = ((l + c + ls) * 0.65f).coerceIn(-1f, 1f)
-                        output[dBase + 1] = ((r + c + rs) * 0.65f).coerceIn(-1f, 1f)
-                    } else {
-                        output[dBase] = input[sBase]
-                        output[dBase + 1] = input[sBase + 1]
+                    when (srcChannels) {
+                        1 -> {
+                            val v = input[sBase]
+                            output[dBase] = v
+                            output[dBase + 1] = v
+                        }
+
+                        3 -> {
+                            // 3.0 (FL, FR, FC) -> Stereo
+                            val l = input[sBase]
+                            val r = input[sBase + 1]
+                            val c = input[sBase + 2] * 0.7071f
+                            output[dBase] = ((l + c) * 0.72f).coerceIn(-1f, 1f)
+                            output[dBase + 1] = ((r + c) * 0.72f).coerceIn(-1f, 1f)
+                        }
+
+                        4 -> {
+                            // Quad / 4.0 (FL, FR, BL, BR) -> Stereo
+                            val l = input[sBase]
+                            val r = input[sBase + 1]
+                            val bl = input[sBase + 2] * 0.7071f
+                            val br = input[sBase + 3] * 0.7071f
+                            output[dBase] = ((l + bl) * 0.72f).coerceIn(-1f, 1f)
+                            output[dBase + 1] = ((r + br) * 0.72f).coerceIn(-1f, 1f)
+                        }
+
+                        5 -> {
+                            // 5.0 (FL, FR, FC, BL, BR — e.g. 5ch FLAC / 5.0 Dolby) -> ITU-R BS.775 Stereo
+                            val l = input[sBase]
+                            val r = input[sBase + 1]
+                            val c = input[sBase + 2] * 0.7071f
+                            val bl = input[sBase + 3] * 0.7071f
+                            val br = input[sBase + 4] * 0.7071f
+                            output[dBase] = ((l + c + bl) * 0.65f).coerceIn(-1f, 1f)
+                            output[dBase + 1] = ((r + c + br) * 0.65f).coerceIn(-1f, 1f)
+                        }
+
+                        6 -> {
+                            // 5.1 (FL, FR, FC, LFE, BL, BR) -> ITU-R BS.775 Stereo
+                            val l = input[sBase]
+                            val r = input[sBase + 1]
+                            val c = input[sBase + 2] * 0.7071f
+                            val ls = input[sBase + 4] * 0.7071f
+                            val rs = input[sBase + 5] * 0.7071f
+                            output[dBase] = ((l + c + ls) * 0.65f).coerceIn(-1f, 1f)
+                            output[dBase + 1] = ((r + c + rs) * 0.65f).coerceIn(-1f, 1f)
+                        }
+
+                        7 -> {
+                            // 6.1 (FL, FR, FC, LFE, BC, SL, SR) -> Stereo
+                            val l = input[sBase]
+                            val r = input[sBase + 1]
+                            val c = input[sBase + 2] * 0.7071f
+                            val bc = input[sBase + 4] * 0.5f
+                            val sl = input[sBase + 5] * 0.7071f
+                            val sr = input[sBase + 6] * 0.7071f
+                            output[dBase] = ((l + c + sl + bc) * 0.6f).coerceIn(-1f, 1f)
+                            output[dBase + 1] = ((r + c + sr + bc) * 0.6f).coerceIn(-1f, 1f)
+                        }
+
+                        else -> {
+                            // 7.1+ (FL, FR, FC, LFE, BL, BR, SL, SR) -> Stereo
+                            val l = input[sBase]
+                            val r = input[sBase + 1]
+                            val c = input[sBase + 2] * 0.7071f
+                            val bl = input[sBase + 4] * 0.5f
+                            val br = input[sBase + 5] * 0.5f
+                            val sl = input[sBase + 6] * 0.5f
+                            val sr = input[sBase + 7] * 0.5f
+                            output[dBase] = ((l + c + bl + sl) * 0.6f).coerceIn(-1f, 1f)
+                            output[dBase + 1] = ((r + c + br + sr) * 0.6f).coerceIn(-1f, 1f)
+                        }
                     }
                 }
 
                 6 -> {
-                    // Up-mix mono or stereo into FL, FR, FC, LFE, BL, BR
-                    val l = input[sBase]
-                    val r = if (srcChannels > 1) input[sBase + 1] else l
-                    val center = (l + r) * 0.5f
-                    output[dBase] = l
-                    output[dBase + 1] = r
-                    output[dBase + 2] = center * 0.7071f
-                    output[dBase + 3] = 0f
-                    output[dBase + 4] = l * 0.5f
-                    output[dBase + 5] = r * 0.5f
+                    when (srcChannels) {
+                        5 -> {
+                            // 5.0 (FL, FR, FC, BL, BR) -> 5.1 (FL, FR, FC, silent LFE, BL, BR)
+                            output[dBase] = input[sBase]
+                            output[dBase + 1] = input[sBase + 1]
+                            output[dBase + 2] = input[sBase + 2]
+                            output[dBase + 3] = 0f
+                            output[dBase + 4] = input[sBase + 3]
+                            output[dBase + 5] = input[sBase + 4]
+                        }
+
+                        7 -> {
+                            // 6.1 (FL, FR, FC, LFE, BC, SL, SR) -> 5.1
+                            val bc = input[sBase + 4] * 0.7071f
+                            output[dBase] = input[sBase]
+                            output[dBase + 1] = input[sBase + 1]
+                            output[dBase + 2] = input[sBase + 2]
+                            output[dBase + 3] = input[sBase + 3]
+                            output[dBase + 4] = ((input[sBase + 5] + bc) * 0.75f).coerceIn(-1f, 1f)
+                            output[dBase + 5] = ((input[sBase + 6] + bc) * 0.75f).coerceIn(-1f, 1f)
+                        }
+
+                        in 8..Int.MAX_VALUE -> {
+                            // 7.1 (FL, FR, FC, LFE, BL, BR, SL, SR) -> 5.1 fold-down
+                            output[dBase] = input[sBase]
+                            output[dBase + 1] = input[sBase + 1]
+                            output[dBase + 2] = input[sBase + 2]
+                            output[dBase + 3] = input[sBase + 3]
+                            output[dBase + 4] = ((input[sBase + 4] + input[sBase + 6]) * 0.7071f).coerceIn(-1f, 1f)
+                            output[dBase + 5] = ((input[sBase + 5] + input[sBase + 7]) * 0.7071f).coerceIn(-1f, 1f)
+                        }
+
+                        4 -> {
+                            // 4.0 (FL, FR, BL, BR) -> 5.1
+                            val l = input[sBase]
+                            val r = input[sBase + 1]
+                            output[dBase] = l
+                            output[dBase + 1] = r
+                            output[dBase + 2] = ((l + r) * 0.3535f).coerceIn(-1f, 1f)
+                            output[dBase + 3] = 0f
+                            output[dBase + 4] = input[sBase + 2]
+                            output[dBase + 5] = input[sBase + 3]
+                        }
+
+                        3 -> {
+                            // 3.0 (FL, FR, FC) -> 5.1
+                            val l = input[sBase]
+                            val r = input[sBase + 1]
+                            output[dBase] = l
+                            output[dBase + 1] = r
+                            output[dBase + 2] = input[sBase + 2]
+                            output[dBase + 3] = 0f
+                            output[dBase + 4] = l * 0.4f
+                            output[dBase + 5] = r * 0.4f
+                        }
+
+                        else -> {
+                            // Up-mix mono or stereo into FL, FR, FC, LFE, BL, BR
+                            val l = input[sBase]
+                            val r = if (srcChannels > 1) input[sBase + 1] else l
+                            val center = (l + r) * 0.5f
+                            output[dBase] = l
+                            output[dBase + 1] = r
+                            output[dBase + 2] = center * 0.7071f
+                            output[dBase + 3] = 0f
+                            output[dBase + 4] = l * 0.5f
+                            output[dBase + 5] = r * 0.5f
+                        }
+                    }
                 }
 
                 else -> {

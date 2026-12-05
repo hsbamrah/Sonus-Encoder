@@ -24,6 +24,17 @@ enum class TargetFormat(val label: String, val shortLabel: String, val standard:
     )
 }
 
+enum class XheAacEngine(val label: String, val shortLabel: String) {
+    EXHALE(
+        label = "exhale v1.2.2 (C++ NDK)",
+        shortLabel = "exhale v1.2.2"
+    ),
+    ANDROID_MEDIACODEC(
+        label = "Android MediaCodec (Native)",
+        shortLabel = "Android Native"
+    )
+}
+
 enum class SampleRateOption(val label: String, val hz: Int?) {
     AUTO("Auto", null),
     HZ_48000("48 kHz", 48000),
@@ -72,6 +83,7 @@ data class ExhalePreset(
 
 data class EncodingSettings(
     val format: TargetFormat = TargetFormat.XHE_AAC,
+    val xheAacEngine: XheAacEngine = XheAacEngine.EXHALE,
     val presetCode: String = "c",
     val customBitrateKbps: Int? = null,
     val sampleRate: SampleRateOption = SampleRateOption.AUTO,
@@ -101,6 +113,11 @@ object EncodingCatalog {
     const val OPUS_MIN_KBPS = 6
     const val OPUS_MAX_KBPS = 510
 
+    // Per Android Developers Guide for native xHE-AAC encoder (c2.android.xheaac.encoder, AOT 42):
+    // Supports 12–400 kbps, 44.1 / 48 kHz, and Mono (1.0) / Stereo (2.0) channels.
+    const val ANDROID_XHE_MIN_KBPS = 12
+    const val ANDROID_XHE_MAX_KBPS = 400
+
     val xheAacPresets = listOf(
         ExhalePreset("a", 36, "36k", "Ultra-low bitrate speech & podcasts (eSBR)", usesEsbr = true),
         ExhalePreset("b", 48, "48k", "Mobile streaming & mixed speech/music (eSBR)", usesEsbr = true),
@@ -109,6 +126,17 @@ object EncodingCatalog {
         ExhalePreset("e", 84, "84k", "Near-transparent xHE-AAC music (eSBR)", usesEsbr = true),
         ExhalePreset("f", 96, "96k", "Broadcast & adaptive streaming high tier (eSBR)", usesEsbr = true),
         ExhalePreset("g", 108, "108k", "Maximum eSBR fidelity tier", usesEsbr = true)
+    )
+
+    val androidXheAacPresets = listOf(
+        ExhalePreset("ax16", 16, "16k", "Ultra-low bitrate voice & messaging (Android xHE-AAC)", usesEsbr = true),
+        ExhalePreset("ax24", 24, "24k", "Compact speech, podcasts & mobile radio (Android xHE-AAC)", usesEsbr = true),
+        ExhalePreset("ax48", 48, "48k", "Efficient mobile speech & music streaming (Android xHE-AAC)", usesEsbr = true),
+        ExhalePreset("ax64", 64, "64k", "Balanced stereo streaming (Android Developers recommended)", usesEsbr = true),
+        ExhalePreset("ax96", 96, "96k", "High-efficiency stereo music streaming (Android xHE-AAC)", usesEsbr = true),
+        ExhalePreset("ax128", 128, "128k", "Broadcast & near-transparent stereo music (Android xHE-AAC)", usesEsbr = true),
+        ExhalePreset("ax256", 256, "256k", "High-headroom mastering & complex transients (Android xHE-AAC)", usesEsbr = true),
+        ExhalePreset("ax400", 400, "400k", "Maximum Android MediaCodec xHE-AAC bitrate (400 kbps)", usesEsbr = true)
     )
 
     val usacPresets = listOf(
@@ -135,11 +163,31 @@ object EncodingCatalog {
         ExhalePreset("o256", 256, "256k", "Studio-reference Opus mastering tier")
     )
 
-    fun presetsFor(format: TargetFormat): List<ExhalePreset> = when (format) {
-        TargetFormat.XHE_AAC -> xheAacPresets
-        TargetFormat.USAC -> usacPresets
-        TargetFormat.OPUS -> opusPresets
+    fun isAndroidNativeXheAac(settings: EncodingSettings): Boolean =
+        settings.format == TargetFormat.XHE_AAC && settings.xheAacEngine == XheAacEngine.ANDROID_MEDIACODEC
+
+    fun presetsFor(settings: EncodingSettings): List<ExhalePreset> = when {
+        isAndroidNativeXheAac(settings) -> androidXheAacPresets
+        settings.format == TargetFormat.XHE_AAC -> xheAacPresets
+        settings.format == TargetFormat.USAC -> usacPresets
+        else -> opusPresets
     }
+
+    fun presetsFor(format: TargetFormat, xheAacEngine: XheAacEngine = XheAacEngine.EXHALE): List<ExhalePreset> =
+        when {
+            format == TargetFormat.XHE_AAC && xheAacEngine == XheAacEngine.ANDROID_MEDIACODEC -> androidXheAacPresets
+            format == TargetFormat.XHE_AAC -> xheAacPresets
+            format == TargetFormat.USAC -> usacPresets
+            else -> opusPresets
+        }
+
+    fun defaultPresetCodeFor(format: TargetFormat, xheAacEngine: XheAacEngine = XheAacEngine.EXHALE): String =
+        when {
+            format == TargetFormat.XHE_AAC && xheAacEngine == XheAacEngine.ANDROID_MEDIACODEC -> "ax64"
+            format == TargetFormat.XHE_AAC -> "c"
+            format == TargetFormat.USAC -> "5"
+            else -> "o96"
+        }
 
     fun containersFor(format: TargetFormat): List<ContainerFormat> =
         if (format == TargetFormat.OPUS) {
@@ -151,19 +199,47 @@ object EncodingCatalog {
     fun defaultContainerFor(format: TargetFormat): ContainerFormat =
         if (format == TargetFormat.OPUS) ContainerFormat.OPUS else ContainerFormat.M4A
 
-    fun sampleRatesFor(format: TargetFormat): List<SampleRateOption> =
-        if (format == TargetFormat.OPUS) {
+    fun sampleRatesFor(settings: EncodingSettings): List<SampleRateOption> = when {
+        settings.format == TargetFormat.OPUS ->
             listOf(SampleRateOption.AUTO, SampleRateOption.HZ_48000, SampleRateOption.HZ_24000)
-        } else {
+
+        isAndroidNativeXheAac(settings) ->
+            listOf(SampleRateOption.AUTO, SampleRateOption.HZ_48000, SampleRateOption.HZ_44100)
+
+        else ->
             SampleRateOption.entries
+    }
+
+    fun channelsFor(settings: EncodingSettings): List<ChannelOption> =
+        if (isAndroidNativeXheAac(settings)) {
+            // Android MediaCodec xHE-AAC encoder supports Mono (1ch) and Stereo (2ch) only
+            listOf(ChannelOption.AUTO, ChannelOption.MONO, ChannelOption.STEREO)
+        } else {
+            ChannelOption.entries
         }
 
-    fun presetForCode(format: TargetFormat, code: String): ExhalePreset {
-        val list = presetsFor(format)
+    fun presetForCode(
+        format: TargetFormat,
+        code: String,
+        xheAacEngine: XheAacEngine = XheAacEngine.EXHALE
+    ): ExhalePreset {
+        val list = presetsFor(format, xheAacEngine)
         return list.firstOrNull { it.code == code } ?: list[minOf(2, list.lastIndex)]
     }
 
-    fun effectiveBitrateKbps(stereoKbps: Int, channels: Int, format: TargetFormat = TargetFormat.XHE_AAC): Int {
+    fun presetForCode(settings: EncodingSettings): ExhalePreset =
+        presetForCode(settings.format, settings.presetCode, settings.xheAacEngine)
+
+    fun effectiveBitrateKbps(
+        stereoKbps: Int,
+        channels: Int,
+        format: TargetFormat = TargetFormat.XHE_AAC,
+        xheAacEngine: XheAacEngine = XheAacEngine.EXHALE
+    ): Int {
+        if (format == TargetFormat.XHE_AAC && xheAacEngine == XheAacEngine.ANDROID_MEDIACODEC) {
+            val factor = if (channels <= 1) 0.5 else 1.0
+            return (stereoKbps * factor).roundToInt().coerceIn(ANDROID_XHE_MIN_KBPS, ANDROID_XHE_MAX_KBPS)
+        }
         val factor = when (channels) {
             1 -> 0.5
             6 -> 2.5
@@ -177,18 +253,29 @@ object EncodingCatalog {
         }
     }
 
+    fun supportsCustomBitrate(settings: EncodingSettings): Boolean =
+        settings.format == TargetFormat.OPUS || isAndroidNativeXheAac(settings)
+
     fun resolveTargetBitrateKbps(settings: EncodingSettings, channels: Int): Int {
         if (settings.format == TargetFormat.OPUS && settings.customBitrateKbps != null) {
             return settings.customBitrateKbps.coerceIn(OPUS_MIN_KBPS, OPUS_MAX_KBPS)
         }
-        val preset = presetForCode(settings.format, settings.presetCode)
-        return effectiveBitrateKbps(preset.stereoKbps, channels, settings.format)
+        if (isAndroidNativeXheAac(settings) && settings.customBitrateKbps != null) {
+            return settings.customBitrateKbps.coerceIn(ANDROID_XHE_MIN_KBPS, ANDROID_XHE_MAX_KBPS)
+        }
+        val preset = presetForCode(settings)
+        return effectiveBitrateKbps(preset.stereoKbps, channels, settings.format, settings.xheAacEngine)
     }
 
-    fun nearestPresetForBitrate(format: TargetFormat, targetKbps: Int, channels: Int): ExhalePreset {
-        val list = presetsFor(format)
+    fun nearestPresetForBitrate(
+        format: TargetFormat,
+        targetKbps: Int,
+        channels: Int,
+        xheAacEngine: XheAacEngine = XheAacEngine.EXHALE
+    ): ExhalePreset {
+        val list = presetsFor(format, xheAacEngine)
         return list.minByOrNull { preset ->
-            abs(effectiveBitrateKbps(preset.stereoKbps, channels, format) - targetKbps)
+            abs(effectiveBitrateKbps(preset.stereoKbps, channels, format, xheAacEngine) - targetKbps)
         } ?: list.first()
     }
 
@@ -211,14 +298,27 @@ object EncodingCatalog {
                 else -> "Custom $kbps kbps VBR · Studio-reference mastering & surround headroom"
             }
         }
-        val preset = presetForCode(settings.format, settings.presetCode)
+        if (isAndroidNativeXheAac(settings) && settings.customBitrateKbps != null) {
+            val kbps = settings.customBitrateKbps.coerceIn(ANDROID_XHE_MIN_KBPS, ANDROID_XHE_MAX_KBPS)
+            val perStereo = if (channels <= 1) kbps * 2 else kbps
+            return when {
+                perStereo < 24 -> "Android MediaCodec $kbps kbps · Ultra-low-bitrate voice & messaging (xHE-AAC)"
+                perStereo < 48 -> "Android MediaCodec $kbps kbps · Compact speech, podcasts & radio (xHE-AAC)"
+                perStereo < 80 -> "Android MediaCodec $kbps kbps · Balanced stereo streaming (Android xHE-AAC)"
+                perStereo < 128 -> "Android MediaCodec $kbps kbps · High-efficiency music & broadcast (xHE-AAC)"
+                perStereo < 256 -> "Android MediaCodec $kbps kbps · Transparent stereo music (Android xHE-AAC)"
+                else -> "Android MediaCodec $kbps kbps · High-headroom mastering tier (up to 400 kbps)"
+            }
+        }
+        val preset = presetForCode(settings)
         return preset.profileNote
     }
 
     fun snapSampleRate(
         sourceHz: Int,
         option: SampleRateOption,
-        format: TargetFormat = TargetFormat.XHE_AAC
+        format: TargetFormat = TargetFormat.XHE_AAC,
+        xheAacEngine: XheAacEngine = XheAacEngine.EXHALE
     ): Int {
         if (format == TargetFormat.OPUS) {
             return when (option) {
@@ -228,16 +328,38 @@ object EncodingCatalog {
                 else -> 48000
             }
         }
+        if (format == TargetFormat.XHE_AAC && xheAacEngine == XheAacEngine.ANDROID_MEDIACODEC) {
+            return when (option) {
+                SampleRateOption.HZ_44100 -> 44100
+                SampleRateOption.HZ_48000 -> 48000
+                SampleRateOption.AUTO -> if (sourceHz == 44100 || sourceHz == 88200 || sourceHz == 22050) 44100 else 48000
+                else -> 48000
+            }
+        }
         option.hz?.let { return it }
         val valid = listOf(24000, 32000, 44100, 48000)
         return valid.minByOrNull { abs(it - sourceHz) } ?: 48000
     }
 
-    fun resolveChannels(sourceChannels: Int, option: ChannelOption): Int {
+    fun resolveChannels(
+        sourceChannels: Int,
+        option: ChannelOption,
+        format: TargetFormat = TargetFormat.XHE_AAC,
+        xheAacEngine: XheAacEngine = XheAacEngine.EXHALE
+    ): Int {
+        if (format == TargetFormat.XHE_AAC && xheAacEngine == XheAacEngine.ANDROID_MEDIACODEC) {
+            return when (option) {
+                ChannelOption.MONO -> 1
+                ChannelOption.STEREO -> 2
+                ChannelOption.SURROUND_5_1 -> 2
+                ChannelOption.AUTO -> if (sourceChannels <= 1) 1 else 2
+            }
+        }
         option.count?.let { return it }
         return when {
             sourceChannels <= 1 -> 1
-            sourceChannels >= 6 -> 6
+            // Preserve 5ch (5.0 FLAC / 5.0 Dolby), 5.1, 6.1, and 7.1 surround as 5.1 (6ch)
+            sourceChannels >= 5 -> 6
             else -> 2
         }
     }
