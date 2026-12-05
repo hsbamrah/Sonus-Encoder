@@ -22,7 +22,7 @@ android {
 
         externalNativeBuild {
             cmake {
-                cppFlags += listOf("-std=c++11", "-O2", "-fexceptions")
+                cppFlags += listOf("-O2", "-fexceptions")
                 arguments += listOf(
                     "-DANDROID_STL=c++_shared",
                     "-DANDROID_ARM_NEON=TRUE"
@@ -92,7 +92,11 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended")
 
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
-    implementation("io.github.marlboro-advance:mediainfo-android:1.0.2")
+
+    // Media3 + Jellyfin FFmpeg software audio decoder (DTS, DTS-HD, Dolby AC-3, E-AC-3, TrueHD, MLP, FLAC, ALAC)
+    implementation("androidx.media3:media3-exoplayer:1.9.0")
+    implementation("androidx.media3:media3-extractor:1.9.0")
+    implementation("org.jellyfin.media3:media3-ffmpeg-decoder:1.9.0+1")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
 }

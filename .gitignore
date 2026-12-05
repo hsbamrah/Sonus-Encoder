@@ -1,0 +1,13 @@
+*.iml
+.gradle
+/local.properties
+/.idea
+.DS_Store
+/build
+/app/build
+/app/.cxx
+/captures
+.externalNativeBuild
+.cxx
+# Auto-fetched native source trees (downloaded automatically by CMake during build)
+/app/src/main/cpp/third_party/

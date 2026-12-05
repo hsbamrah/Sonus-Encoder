@@ -1,6 +1,7 @@
 package com.sonususac.app.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -18,7 +19,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -37,6 +39,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -51,7 +54,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.sonususac.app.audio.MediaInfoSection
+import kotlinx.coroutines.delay
+
+private val SectionTopShape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
+private val SectionFullShape = RoundedCornerShape(24.dp)
+private val SectionBottomShape = RoundedCornerShape(bottomStart = 24.dp, bottomEnd = 24.dp)
 
 @Composable
 fun MediaInfoScreen(
@@ -62,8 +69,18 @@ fun MediaInfoScreen(
 
     val colors = MaterialTheme.colorScheme
     val clipboard = LocalClipboardManager.current
+    val listState = rememberLazyListState()
     var showRawText by remember(pageState.title, pageState.sourceKind) { mutableStateOf(false) }
-    var copiedFeedback by remember(pageState.title, pageState.sourceKind) { mutableStateOf(false) }
+    var copiedLabel by remember(pageState.title, pageState.sourceKind) { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(copiedLabel) {
+        if (copiedLabel != null) {
+            delay(1800L)
+            copiedLabel = null
+        }
+    }
+
+    val isCopied = copiedLabel != null
 
     Scaffold(
         containerColor = colors.surface,
@@ -101,9 +118,9 @@ fun MediaInfoScreen(
                             color = colors.onSurface
                         )
                         Text(
-                            text = "${pageState.sourceKind} · ${pageState.title}",
+                            text = copiedLabel ?: "${pageState.sourceKind} · ${pageState.title}",
                             style = MaterialTheme.typography.bodySmall,
-                            color = colors.onSurfaceVariant,
+                            color = if (isCopied) colors.primary else colors.onSurfaceVariant,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
@@ -114,16 +131,16 @@ fun MediaInfoScreen(
                         FilledTonalIconButton(
                             onClick = {
                                 clipboard.setText(AnnotatedString(headerReport.rawText))
-                                copiedFeedback = true
+                                copiedLabel = "Copied full MediaInfo report"
                             },
                             colors = IconButtonDefaults.filledTonalIconButtonColors(
-                                containerColor = if (copiedFeedback) colors.primaryContainer else colors.surfaceContainerHighest,
-                                contentColor = if (copiedFeedback) colors.onPrimaryContainer else colors.onSurface
+                                containerColor = if (isCopied) colors.primaryContainer else colors.surfaceContainerHighest,
+                                contentColor = if (isCopied) colors.onPrimaryContainer else colors.onSurface
                             ),
                             modifier = Modifier.size(40.dp)
                         ) {
                             Icon(
-                                imageVector = if (copiedFeedback) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                                imageVector = if (isCopied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
                                 contentDescription = "Copy full MediaInfo report",
                                 modifier = Modifier.size(18.dp)
                             )
@@ -165,7 +182,7 @@ fun MediaInfoScreen(
                 ) {
                     Surface(
                         color = colors.errorContainer,
-                        shape = RoundedCornerShape(24.dp),
+                        shape = SectionFullShape,
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Row(
@@ -191,7 +208,11 @@ fun MediaInfoScreen(
 
             pageState.report != null -> {
                 val report = pageState.report
+                // Flattened LazyColumn: each section header and metadata row is an independent,
+                // keyed, contentType-tagged item without SelectionContainer layout overhead.
+                // This keeps scrolling locked to 60/120fps even on large multi-stream MKV/MP4 files.
                 LazyColumn(
+                    state = listState,
                     modifier = Modifier
                         .fillMaxSize()
                         .padding(top = innerPadding.calculateTopPadding())
@@ -202,11 +223,13 @@ fun MediaInfoScreen(
                         top = 6.dp,
                         bottom = 28.dp
                     ),
-                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                    verticalArrangement = Arrangement.Top
                 ) {
-                    item {
+                    item(key = "header_controls", contentType = "controls") {
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 14.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
@@ -238,10 +261,10 @@ fun MediaInfoScreen(
                     }
 
                     if (showRawText || report.sections.isEmpty()) {
-                        item {
+                        item(key = "raw_text_card", contentType = "raw_text") {
                             Surface(
                                 color = colors.surfaceContainerLow,
-                                shape = RoundedCornerShape(24.dp),
+                                shape = SectionFullShape,
                                 modifier = Modifier.fillMaxWidth()
                             ) {
                                 SelectionContainer {
@@ -259,12 +282,126 @@ fun MediaInfoScreen(
                             }
                         }
                     } else {
-                        items(report.sections) { section ->
-                            MediaInfoSectionCard(section = section)
+                        report.sections.forEachIndexed { sectionIdx, section ->
+                            val hasFields = section.fields.isNotEmpty()
+                            item(
+                                key = "sec_hdr_$sectionIdx",
+                                contentType = "section_header"
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(if (hasFields) SectionTopShape else SectionFullShape)
+                                        .background(colors.surfaceContainerLow)
+                                        .padding(
+                                            start = 16.dp,
+                                            end = 16.dp,
+                                            top = 14.dp,
+                                            bottom = if (hasFields) 10.dp else 14.dp
+                                        )
+                                ) {
+                                    Surface(
+                                        color = colors.primaryContainer,
+                                        shape = CircleShape
+                                    ) {
+                                        Text(
+                                            text = section.title,
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = colors.onPrimaryContainer,
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                                        )
+                                    }
+                                }
+                            }
+
+                            itemsIndexed(
+                                items = section.fields,
+                                key = { fIdx, _ -> "sec_${sectionIdx}_f_$fIdx" },
+                                contentType = { _, _ -> "field_row" }
+                            ) { fIdx, field ->
+                                val isLast = fIdx == section.fields.lastIndex
+                                MediaInfoFieldRow(
+                                    fieldKey = field.first,
+                                    fieldValue = field.second,
+                                    showTopDivider = fIdx > 0,
+                                    isLastInSection = isLast,
+                                    onCopyField = {
+                                        clipboard.setText(AnnotatedString("${field.first}: ${field.second}"))
+                                        copiedLabel = "Copied ${field.first}"
+                                    }
+                                )
+                            }
+
+                            item(
+                                key = "sec_gap_$sectionIdx",
+                                contentType = "spacer"
+                            ) {
+                                Spacer(modifier = Modifier.height(14.dp))
+                            }
                         }
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun MediaInfoFieldRow(
+    fieldKey: String,
+    fieldValue: String,
+    showTopDivider: Boolean,
+    isLastInSection: Boolean,
+    onCopyField: () -> Unit
+) {
+    val colors = MaterialTheme.colorScheme
+    val rowModifier = if (isLastInSection) {
+        Modifier
+            .fillMaxWidth()
+            .clip(SectionBottomShape)
+            .background(colors.surfaceContainerLow)
+            .clickable(onClick = onCopyField)
+    } else {
+        Modifier
+            .fillMaxWidth()
+            .background(colors.surfaceContainerLow)
+            .clickable(onClick = onCopyField)
+    }
+
+    Column(modifier = rowModifier) {
+        if (showTopDivider) {
+            HorizontalDivider(
+                color = colors.outlineVariant.copy(alpha = 0.35f),
+                modifier = Modifier.padding(horizontal = 16.dp)
+            )
+        }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(
+                    start = 16.dp,
+                    end = 16.dp,
+                    top = 8.dp,
+                    bottom = if (isLastInSection) 14.dp else 8.dp
+                ),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.Top
+        ) {
+            Text(
+                text = fieldKey,
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.onSurfaceVariant,
+                modifier = Modifier
+                    .weight(0.42f)
+                    .padding(end = 8.dp)
+            )
+            Text(
+                text = fieldValue,
+                style = MaterialTheme.typography.bodySmall,
+                fontWeight = FontWeight.SemiBold,
+                color = colors.onSurface,
+                modifier = Modifier.weight(0.58f)
+            )
         }
     }
 }
@@ -276,72 +413,27 @@ private fun MediaInfoModePill(
     onClick: () -> Unit
 ) {
     val colors = MaterialTheme.colorScheme
+    val bgColor by animateColorAsState(
+        targetValue = if (selected) colors.primary else colors.surfaceContainerHighest,
+        animationSpec = SonusMotion.ColorExpressive,
+        label = "mi_pill_bg_$label"
+    )
+    val fgColor by animateColorAsState(
+        targetValue = if (selected) colors.onPrimary else colors.onSurfaceVariant,
+        animationSpec = SonusMotion.ColorExpressive,
+        label = "mi_pill_fg_$label"
+    )
     Box(
         modifier = Modifier
             .clip(CircleShape)
-            .background(if (selected) colors.primary else colors.surfaceContainerHighest)
+            .background(bgColor)
             .clickable(onClick = onClick)
             .padding(horizontal = 13.dp, vertical = 7.dp)
     ) {
         Text(
             text = label,
             style = MaterialTheme.typography.labelMedium,
-            color = if (selected) colors.onPrimary else colors.onSurfaceVariant
+            color = fgColor
         )
-    }
-}
-
-@Composable
-private fun MediaInfoSectionCard(section: MediaInfoSection) {
-    val colors = MaterialTheme.colorScheme
-    Surface(
-        color = colors.surfaceContainerLow,
-        shape = RoundedCornerShape(24.dp),
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Column(modifier = Modifier.padding(16.dp)) {
-            Surface(
-                color = colors.primaryContainer,
-                shape = CircleShape
-            ) {
-                Text(
-                    text = section.title,
-                    style = MaterialTheme.typography.labelLarge,
-                    color = colors.onPrimaryContainer,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
-                )
-            }
-            Spacer(modifier = Modifier.height(12.dp))
-            SelectionContainer {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    section.fields.forEachIndexed { idx, (key, value) ->
-                        if (idx > 0) {
-                            HorizontalDivider(color = colors.outlineVariant.copy(alpha = 0.4f))
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.Top
-                        ) {
-                            Text(
-                                text = key,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = colors.onSurfaceVariant,
-                                modifier = Modifier
-                                    .weight(0.42f)
-                                    .padding(end = 8.dp)
-                            )
-                            Text(
-                                text = value,
-                                style = MaterialTheme.typography.bodySmall,
-                                fontWeight = FontWeight.SemiBold,
-                                color = colors.onSurface,
-                                modifier = Modifier.weight(0.58f)
-                            )
-                        }
-                    }
-                }
-            }
-        }
     }
 }

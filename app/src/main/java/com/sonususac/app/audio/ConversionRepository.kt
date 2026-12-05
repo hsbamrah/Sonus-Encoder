@@ -8,6 +8,7 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import androidx.compose.runtime.Immutable
 import androidx.core.content.FileProvider
 import com.sonususac.app.nativebridge.SonusNativeEncoder
 import kotlinx.coroutines.Dispatchers
@@ -16,6 +17,7 @@ import java.io.File
 import java.io.FileInputStream
 import java.util.UUID
 
+@Immutable
 data class ConversionOutput(
     val outputFile: File,
     val outputFilename: String,
@@ -85,6 +87,67 @@ class ConversionRepository(private val context: Context) {
 
         val startMs = System.currentTimeMillis()
         try {
+            // Fast lossless audio stream extraction path (zero decoding, zero re-encoding)
+            if (settings.format == TargetFormat.EXTRACT) {
+                onProgress(
+                    ConversionProgressUpdate(
+                        phase = ConversionPhase.ENCODING,
+                        stageLabel = "Extracting audio stream (0%)",
+                        decodePercent = 100,
+                        encodePercent = 0
+                    )
+                )
+                val extracted = AudioStreamExtractor.extractLossless(
+                    context = context,
+                    sourceUri = sourceUri,
+                    originalName = originalName,
+                    workDir = workDir,
+                    jobId = jobId,
+                    onProgressPercent = { pct ->
+                        onProgress(
+                            ConversionProgressUpdate(
+                                phase = ConversionPhase.ENCODING,
+                                stageLabel = "Extracting audio stream ($pct%)",
+                                decodePercent = 100,
+                                encodePercent = pct
+                            )
+                        )
+                    }
+                )
+                onProgress(
+                    ConversionProgressUpdate(
+                        phase = ConversionPhase.COMPLETED,
+                        stageLabel = "Extracted",
+                        decodePercent = 100,
+                        encodePercent = 100
+                    )
+                )
+                return@withContext ConversionOutput(
+                    outputFile = extracted.outputFile,
+                    outputFilename = extracted.outputFilename,
+                    mimeType = extracted.mimeType,
+                    inputSizeBytes = inputSizeBytes,
+                    outputSizeBytes = extracted.outputFile.length(),
+                    elapsedMs = System.currentTimeMillis() - startMs,
+                    resolvedSampleRateHz = extracted.sampleRateHz,
+                    resolvedChannels = extracted.channels,
+                    effectiveTargetKbps = extracted.averageBitrateKbps?.toInt() ?: 0,
+                    encoderEngineLabel = extracted.codecLabel,
+                    exhaleStats = ExhaleStats(
+                        averageBitrateKbps = extracted.averageBitrateKbps,
+                        rawLog = "Lossless audio stream extraction (zero re-encoding)."
+                    ),
+                    inspection = Mp4InspectionSummary(
+                        majorBrand = extracted.outputFilename.substringAfterLast('.', "copy").uppercase(),
+                        codecString = extracted.codecLabel,
+                        audioObjectType = null,
+                        isUsacVerified = false,
+                        isOpusVerified = false,
+                        atoms = emptyList()
+                    )
+                )
+            }
+
             onProgress(
                 ConversionProgressUpdate(
                     phase = ConversionPhase.DECODING,

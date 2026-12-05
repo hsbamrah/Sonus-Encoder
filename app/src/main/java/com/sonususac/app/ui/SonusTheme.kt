@@ -57,28 +57,28 @@ val LocalSonusSemanticColors = staticCompositionLocalOf { LightSemanticColors }
  */
 object SonusMotion {
     val SpatialExpressive: SpringSpec<Dp> = spring(
-        dampingRatio = 0.68f,
-        stiffness = 460f
+        dampingRatio = 0.88f,
+        stiffness = 420f
     )
     val SpatialFast: SpringSpec<Dp> = spring(
-        dampingRatio = 0.72f,
-        stiffness = 700f
+        dampingRatio = 0.90f,
+        stiffness = 560f
     )
     val ColorExpressive: SpringSpec<Color> = spring(
         dampingRatio = Spring.DampingRatioNoBouncy,
-        stiffness = 500f
+        stiffness = 440f
     )
     val ProgressSpring: SpringSpec<Float> = spring(
         dampingRatio = Spring.DampingRatioNoBouncy,
-        stiffness = 220f
+        stiffness = 300f
     )
     val RotationExpressive: SpringSpec<Float> = spring(
-        dampingRatio = 0.65f,
-        stiffness = 440f
+        dampingRatio = 0.88f,
+        stiffness = 420f
     )
     val ExpandExpressive: SpringSpec<IntSize> = spring(
-        dampingRatio = 0.78f,
-        stiffness = 400f
+        dampingRatio = 0.92f,
+        stiffness = 380f
     )
 }
 

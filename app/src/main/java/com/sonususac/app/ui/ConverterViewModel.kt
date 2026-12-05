@@ -2,12 +2,23 @@ package com.sonususac.app.ui
 
 import android.app.Application
 import android.content.Intent
-import android.media.AudioAttributes
+import android.media.AudioAttributes as AndroidAudioAttributes
 import android.media.MediaMetadataRetriever
 import android.media.MediaPlayer
 import android.net.Uri
+import androidx.annotation.OptIn
+import androidx.compose.runtime.Immutable
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.decoder.ffmpeg.FfmpegLibrary
+import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.ExoPlayer
 import com.sonususac.app.audio.AndroidXheAacCapability
 import com.sonususac.app.audio.ChannelOption
 import com.sonususac.app.audio.ContainerFormat
@@ -33,6 +44,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.util.UUID
 
 enum class JobStatus {
@@ -42,6 +54,7 @@ enum class JobStatus {
     ERROR
 }
 
+@Immutable
 data class AudioQueueItem(
     val id: String,
     val uri: Uri,
@@ -62,13 +75,16 @@ data class AudioQueueItem(
     val errorMessage: String? = null
 )
 
+@Immutable
 data class EncoderVersionInfo(
     val exhaleVersion: String,
     val opusVersion: String,
     val mediaInfoVersion: String,
+    val ffmpegVersion: String,
     val androidXheAacCapability: AndroidXheAacCapability
 )
 
+@Immutable
 data class MediaInfoPageState(
     val title: String,
     val sourceKind: String,
@@ -77,6 +93,7 @@ data class MediaInfoPageState(
     val errorMessage: String? = null
 )
 
+@Immutable
 data class ConverterUiState(
     val settings: EncodingSettings = EncodingSettings(),
     val bitrateInputText: String = "60",
@@ -89,6 +106,7 @@ data class ConverterUiState(
     val activeMediaInfoPage: MediaInfoPageState? = null
 )
 
+@OptIn(UnstableApi::class)
 class ConverterViewModel(application: Application) : AndroidViewModel(application) {
     private val appContext = application.applicationContext
     private val repository = ConversionRepository(appContext)
@@ -96,7 +114,8 @@ class ConverterViewModel(application: Application) : AndroidViewModel(applicatio
     private val _uiState = MutableStateFlow(ConverterUiState())
     val uiState: StateFlow<ConverterUiState> = _uiState.asStateFlow()
 
-    private var mediaPlayer: MediaPlayer? = null
+    private var exoPlayer: ExoPlayer? = null
+    private var fallbackMediaPlayer: MediaPlayer? = null
     private var playbackTickerJob: Job? = null
     private var mediaInfoJob: Job? = null
     private var nextBannerId = 1L
@@ -117,10 +136,17 @@ class ConverterViewModel(application: Application) : AndroidViewModel(applicatio
             "libopus 1.6.1"
         }
         val mediaInfoVer = MediaInfoInspector.getLibraryVersion()
+        val ffmpegVer = try {
+            val v = FfmpegLibrary.getVersion()
+            if (!v.isNullOrBlank()) "Media3 1.9.0 + FFmpeg $v" else "Media3 1.9.0 + FFmpeg"
+        } catch (_: Throwable) {
+            "Media3 1.9.0 + FFmpeg"
+        }
         EncoderVersionInfo(
             exhaleVersion = exhaleVer,
             opusVersion = opusVer,
             mediaInfoVersion = mediaInfoVer,
+            ffmpegVersion = ffmpegVer,
             androidXheAacCapability = androidXheAacCapability
         )
     }
@@ -164,7 +190,7 @@ class ConverterViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    fun addAudioUris(uris: List<Uri>) {
+    fun addAudioUris(uris: List<Uri>, fromShare: Boolean = false) {
         if (uris.isEmpty()) return
         val newItems = uris.map { uri ->
             val (name, size) = repository.queryFileInfo(uri)
@@ -178,10 +204,18 @@ class ConverterViewModel(application: Application) : AndroidViewModel(applicatio
         _uiState.update { state ->
             state.copy(
                 queue = newItems + state.queue,
-                statusBanner = null
+                statusBanner = null,
+                activeMediaInfoPage = null
             )
         }
-        // Probe media durations in background so input scrub bars have exact ranges immediately
+        if (fromShare) {
+            val label = if (newItems.size == 1) {
+                "Shared ${newItems.first().displayName}"
+            } else {
+                "Loaded ${newItems.size} shared files"
+            }
+            showBanner(label)
+        }
         viewModelScope.launch {
             newItems.forEach { item ->
                 val dur = withContext(Dispatchers.IO) { probeDurationMs(item.uri) }
@@ -368,8 +402,48 @@ class ConverterViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     // =========================================================================
-    // MediaInfo Inspector Page
+    // MediaInfo Inspector Page (Queue Items + External Android Share Target)
     // =========================================================================
+
+    fun openExternalMediaInfo(uri: Uri) {
+        val (name, size) = repository.queryFileInfo(uri)
+        mediaInfoJob?.cancel()
+        _uiState.update {
+            it.copy(
+                activeMediaInfoPage = MediaInfoPageState(
+                    title = name,
+                    sourceKind = "Shared Media",
+                    isLoading = true
+                )
+            )
+        }
+        mediaInfoJob = viewModelScope.launch {
+            try {
+                val report = repository.inspectInputMediaInfo(uri, name, size)
+                _uiState.update { state ->
+                    val current = state.activeMediaInfoPage ?: return@update state
+                    state.copy(
+                        activeMediaInfoPage = current.copy(
+                            isLoading = false,
+                            report = report.copy(sourceKind = "Shared Media"),
+                            errorMessage = null
+                        )
+                    )
+                }
+            } catch (ex: Exception) {
+                _uiState.update { state ->
+                    val current = state.activeMediaInfoPage ?: return@update state
+                    state.copy(
+                        activeMediaInfoPage = current.copy(
+                            isLoading = false,
+                            report = null,
+                            errorMessage = ex.message ?: "Failed to inspect shared file with MediaInfo."
+                        )
+                    )
+                }
+            }
+        }
+    }
 
     fun openInputMediaInfo(id: String) {
         val item = _uiState.value.queue.firstOrNull { it.id == id } ?: return
@@ -457,7 +531,7 @@ class ConverterViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     // =========================================================================
-    // Playback & Scrubbing (Input + Output)
+    // Media3 ExoPlayer + FFmpeg Playback & Scrubbing (Input + Output)
     // =========================================================================
 
     fun togglePlayInput(id: String) {
@@ -468,14 +542,13 @@ class ConverterViewModel(application: Application) : AndroidViewModel(applicatio
             return
         }
         val item = currentState.queue.firstOrNull { it.id == id } ?: return
-        startPlayback(
+        startExoPlayback(
             key = key,
             itemId = id,
             isOutput = false,
+            mediaItem = MediaItem.fromUri(item.uri),
             startPositionMs = item.inputPositionMs
-        ) { player ->
-            player.setDataSource(appContext, item.uri)
-        }
+        )
     }
 
     fun togglePlayOutput(id: String) {
@@ -487,18 +560,18 @@ class ConverterViewModel(application: Application) : AndroidViewModel(applicatio
         }
         val item = currentState.queue.firstOrNull { it.id == id } ?: return
         val outputFile = item.output?.outputFile ?: return
-        if (!outputFile.exists()) {
+        if (!outputFile.exists() || outputFile.length() == 0L) {
             showBanner("Encoded file is no longer available for playback.")
             return
         }
-        startPlayback(
+        startExoPlayback(
             key = key,
             itemId = id,
             isOutput = true,
-            startPositionMs = item.outputPositionMs
-        ) { player ->
-            player.setDataSource(outputFile.absolutePath)
-        }
+            mediaItem = MediaItem.fromUri(Uri.fromFile(outputFile)),
+            startPositionMs = item.outputPositionMs,
+            outputFilePath = outputFile.absolutePath
+        )
     }
 
     fun seekInput(id: String, positionMs: Long) {
@@ -508,10 +581,9 @@ class ConverterViewModel(application: Application) : AndroidViewModel(applicatio
             val target = if (maxDur > 0L) clamped.coerceIn(0L, maxDur) else clamped
             item.copy(inputPositionMs = target)
         }
-        val key = "$id:input"
-        if (_uiState.value.activePlaybackKey == key) {
+        if (_uiState.value.activePlaybackKey == "$id:input") {
             try {
-                mediaPlayer?.seekTo(clamped.toInt())
+                exoPlayer?.seekTo(clamped)
             } catch (_: Exception) {
             }
         }
@@ -524,17 +596,41 @@ class ConverterViewModel(application: Application) : AndroidViewModel(applicatio
             val target = if (maxDur > 0L) clamped.coerceIn(0L, maxDur) else clamped
             item.copy(outputPositionMs = target)
         }
-        val key = "$id:output"
-        if (_uiState.value.activePlaybackKey == key) {
+        if (_uiState.value.activePlaybackKey == "$id:output") {
             try {
-                mediaPlayer?.seekTo(clamped.toInt())
+                exoPlayer?.seekTo(clamped)
+                fallbackMediaPlayer?.seekTo(clamped.toInt())
             } catch (_: Exception) {
             }
         }
     }
 
     private fun togglePauseResumeActive() {
-        val player = mediaPlayer ?: run {
+        val mp = fallbackMediaPlayer
+        if (mp != null) {
+            try {
+                if (mp.isPlaying) {
+                    mp.pause()
+                    playbackTickerJob?.cancel()
+                    _uiState.update { it.copy(isPlaybackPaused = true) }
+                } else {
+                    mp.start()
+                    _uiState.update { it.copy(isPlaybackPaused = false) }
+                    val activeKey = _uiState.value.activePlaybackKey
+                    if (activeKey != null) {
+                        val parts = activeKey.split(":")
+                        if (parts.size == 2) {
+                            startPositionTicker(parts[0], parts[1] == "output")
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+                stopPlayback()
+            }
+            return
+        }
+
+        val player = exoPlayer ?: run {
             stopPlayback()
             return
         }
@@ -544,7 +640,7 @@ class ConverterViewModel(application: Application) : AndroidViewModel(applicatio
                 playbackTickerJob?.cancel()
                 _uiState.update { it.copy(isPlaybackPaused = true) }
             } else {
-                player.start()
+                player.play()
                 _uiState.update { it.copy(isPlaybackPaused = false) }
                 val activeKey = _uiState.value.activePlaybackKey
                 if (activeKey != null) {
@@ -559,19 +655,35 @@ class ConverterViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    fun stopPlayback() {
+    private fun releasePlayersOnly() {
         playbackTickerJob?.cancel()
         playbackTickerJob = null
+        try {
+            exoPlayer?.stop()
+        } catch (_: Exception) {
+        }
+        try {
+            exoPlayer?.release()
+        } catch (_: Exception) {
+        }
+        exoPlayer = null
+
+        try {
+            if (fallbackMediaPlayer?.isPlaying == true) {
+                fallbackMediaPlayer?.stop()
+            }
+        } catch (_: Exception) {
+        }
+        try {
+            fallbackMediaPlayer?.release()
+        } catch (_: Exception) {
+        }
+        fallbackMediaPlayer = null
+    }
+
+    fun stopPlayback() {
         val prevKey = _uiState.value.activePlaybackKey
-        try {
-            mediaPlayer?.stop()
-        } catch (_: Exception) {
-        }
-        try {
-            mediaPlayer?.release()
-        } catch (_: Exception) {
-        }
-        mediaPlayer = null
+        releasePlayersOnly()
         _uiState.update { it.copy(activePlaybackKey = null, isPlaybackPaused = false) }
         if (prevKey != null) {
             val parts = prevKey.split(":")
@@ -585,76 +697,140 @@ class ConverterViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    private fun startPlayback(
+    @OptIn(UnstableApi::class)
+    private fun startExoPlayback(
         key: String,
         itemId: String,
         isOutput: Boolean,
+        mediaItem: MediaItem,
         startPositionMs: Long,
-        configureSource: (MediaPlayer) -> Unit
+        outputFilePath: String? = null
     ) {
-        playbackTickerJob?.cancel()
-        playbackTickerJob = null
-        try {
-            mediaPlayer?.stop()
-        } catch (_: Exception) {
-        }
-        try {
-            mediaPlayer?.release()
-        } catch (_: Exception) {
-        }
-        mediaPlayer = null
+        releasePlayersOnly()
 
-        val player = MediaPlayer()
         try {
-            player.setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                    .build()
-            )
-            configureSource(player)
-            player.setOnCompletionListener {
-                stopPlayback()
-            }
-            player.setOnErrorListener { _, _, _ ->
-                stopPlayback()
-                showBanner("Audio playback is not supported for this format on this Android device.")
-                true
+            // EXTENSION_RENDERER_MODE_ON prefers Android's native MediaCodecAudioRenderer first
+            // (which natively decodes xHE-AAC / USAC mp4a.40.42, Opus, AAC, MP3, standard FLAC)
+            // while still using Jellyfin's FfmpegAudioRenderer automatically for DTS, Dolby
+            // AC-3/E-AC-3/TrueHD/MLP, ALAC, and multichannel FLAC.
+            val renderersFactory = DefaultRenderersFactory(appContext)
+                .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
+            val audioAttrs = AudioAttributes.Builder()
+                .setUsage(C.USAGE_MEDIA)
+                .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
+                .build()
+
+            val player = ExoPlayer.Builder(appContext, renderersFactory)
+                .setAudioAttributes(audioAttrs, true)
+                .build()
+
+            player.addListener(object : Player.Listener {
+                override fun onPlaybackStateChanged(playbackState: Int) {
+                    if (playbackState == Player.STATE_READY) {
+                        val dur = player.duration
+                        if (dur != C.TIME_UNSET && dur > 0L) {
+                            updateItem(itemId) { item ->
+                                if (isOutput) {
+                                    item.copy(outputDurationMs = dur)
+                                } else {
+                                    item.copy(inputDurationMs = dur)
+                                }
+                            }
+                        }
+                    } else if (playbackState == Player.STATE_ENDED) {
+                        stopPlayback()
+                    }
+                }
+
+                override fun onPlayerError(error: PlaybackException) {
+                    if (isOutput && outputFilePath != null) {
+                        startFallbackMediaPlayer(
+                            key = key,
+                            itemId = itemId,
+                            filePath = outputFilePath,
+                            startPositionMs = startPositionMs
+                        )
+                    } else {
+                        stopPlayback()
+                        showBanner("Playback failed: ${error.localizedMessage ?: "unsupported audio format"}")
+                    }
+                }
+            })
+
+            player.setMediaItem(mediaItem)
+            if (startPositionMs > 0L) {
+                player.seekTo(startPositionMs)
             }
             player.prepare()
-            val durationMs = player.duration.toLong().coerceAtLeast(0L)
-            val safeSeek = if (durationMs > 500L && startPositionMs in 1L until (durationMs - 250L)) {
-                startPositionMs
-            } else {
-                0L
-            }
-            if (safeSeek > 0L) {
-                player.seekTo(safeSeek.toInt())
-            }
-            player.start()
-            mediaPlayer = player
+            player.play()
+            exoPlayer = player
 
-            updateItem(itemId) { item ->
-                if (isOutput) {
-                    item.copy(
-                        outputDurationMs = if (durationMs > 0L) durationMs else item.outputDurationMs,
-                        outputPositionMs = safeSeek
-                    )
-                } else {
-                    item.copy(
-                        inputDurationMs = if (durationMs > 0L) durationMs else item.inputDurationMs,
-                        inputPositionMs = safeSeek
-                    )
-                }
-            }
             _uiState.update { it.copy(activePlaybackKey = key, isPlaybackPaused = false) }
             startPositionTicker(itemId, isOutput)
         } catch (ex: Exception) {
-            try {
-                player.release()
-            } catch (_: Exception) {
+            if (isOutput && outputFilePath != null) {
+                startFallbackMediaPlayer(
+                    key = key,
+                    itemId = itemId,
+                    filePath = outputFilePath,
+                    startPositionMs = startPositionMs
+                )
+            } else {
+                releasePlayersOnly()
+                _uiState.update { it.copy(activePlaybackKey = null, isPlaybackPaused = false) }
+                showBanner("Playback failed: ${ex.message ?: "unsupported audio format"}")
             }
-            mediaPlayer = null
+        }
+    }
+
+    private fun startFallbackMediaPlayer(
+        key: String,
+        itemId: String,
+        filePath: String,
+        startPositionMs: Long
+    ) {
+        releasePlayersOnly()
+        try {
+            val mp = MediaPlayer()
+            mp.setAudioAttributes(
+                AndroidAudioAttributes.Builder()
+                    .setUsage(AndroidAudioAttributes.USAGE_MEDIA)
+                    .setContentType(AndroidAudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build()
+            )
+            mp.setDataSource(filePath)
+            mp.setOnPreparedListener { prepared ->
+                val dur = try {
+                    prepared.duration.toLong().coerceAtLeast(0L)
+                } catch (_: Exception) {
+                    0L
+                }
+                if (dur > 0L) {
+                    updateItem(itemId) { it.copy(outputDurationMs = dur) }
+                }
+                if (startPositionMs > 0L) {
+                    try {
+                        prepared.seekTo(startPositionMs.toInt())
+                    } catch (_: Exception) {
+                    }
+                }
+                prepared.start()
+                _uiState.update { it.copy(activePlaybackKey = key, isPlaybackPaused = false) }
+                startPositionTicker(itemId, isOutput = true)
+            }
+            mp.setOnCompletionListener {
+                stopPlayback()
+            }
+            mp.setOnErrorListener { _, _, _ ->
+                stopPlayback()
+                showBanner("Playback failed: this device cannot decode the output format.")
+                true
+            }
+            fallbackMediaPlayer = mp
+            _uiState.update { it.copy(activePlaybackKey = key, isPlaybackPaused = false) }
+            mp.prepareAsync()
+        } catch (ex: Exception) {
+            releasePlayersOnly()
             _uiState.update { it.copy(activePlaybackKey = null, isPlaybackPaused = false) }
             showBanner("Playback failed: ${ex.message ?: "unsupported audio format"}")
         }
@@ -664,29 +840,65 @@ class ConverterViewModel(application: Application) : AndroidViewModel(applicatio
         playbackTickerJob?.cancel()
         playbackTickerJob = viewModelScope.launch {
             while (isActive) {
-                val player = mediaPlayer ?: break
-                val pos = try {
-                    if (player.isPlaying) player.currentPosition.toLong().coerceAtLeast(0L) else null
+                val exo = exoPlayer
+                val mp = fallbackMediaPlayer
+                if (exo == null && mp == null) break
+
+                val pos: Long? = try {
+                    when {
+                        exo != null -> exo.currentPosition.coerceAtLeast(0L)
+                        mp != null && mp.isPlaying -> mp.currentPosition.toLong().coerceAtLeast(0L)
+                        else -> null
+                    }
                 } catch (_: Exception) {
                     null
                 }
+                val dur: Long = try {
+                    when {
+                        exo != null -> {
+                            val d = exo.duration
+                            if (d != C.TIME_UNSET && d > 0L) d else 0L
+                        }
+                        mp != null -> mp.duration.toLong().coerceAtLeast(0L)
+                        else -> 0L
+                    }
+                } catch (_: Exception) {
+                    0L
+                }
                 if (pos != null) {
                     updateItem(itemId) { item ->
-                        if (isOutput) item.copy(outputPositionMs = pos) else item.copy(inputPositionMs = pos)
+                        if (isOutput) {
+                            val nextDur = if (dur > 0L) dur else item.outputDurationMs
+                            if (item.outputPositionMs == pos && item.outputDurationMs == nextDur) {
+                                item
+                            } else {
+                                item.copy(outputPositionMs = pos, outputDurationMs = nextDur)
+                            }
+                        } else {
+                            val nextDur = if (dur > 0L) dur else item.inputDurationMs
+                            if (item.inputPositionMs == pos && item.inputDurationMs == nextDur) {
+                                item
+                            } else {
+                                item.copy(inputPositionMs = pos, inputDurationMs = nextDur)
+                            }
+                        }
                     }
                 }
-                delay(120L)
+                delay(150L)
             }
         }
     }
 
     // =========================================================================
-    // Conversion Execution
+    // Conversion & Re-encode Execution
     // =========================================================================
 
     fun convertSingle(id: String) {
         if (_uiState.value.isBatchRunning) return
         val item = _uiState.value.queue.firstOrNull { it.id == id } ?: return
+        if (_uiState.value.activePlaybackKey == "$id:output") {
+            stopPlayback()
+        }
         viewModelScope.launch {
             _uiState.update { it.copy(isBatchRunning = true, statusBanner = null) }
             runItemConversion(item, _uiState.value.settings)
@@ -710,11 +922,14 @@ class ConverterViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     private suspend fun runItemConversion(item: AudioQueueItem, settings: EncodingSettings) {
+        val previousOutputFile: File? = item.output?.outputFile
+        val isExtract = settings.format == TargetFormat.EXTRACT
+
         updateItem(item.id) {
             it.copy(
                 status = JobStatus.PROCESSING,
                 phase = ConversionPhase.DECODING,
-                stageLabel = "Decoding audio stream (0%)",
+                stageLabel = if (isExtract) "Extracting audio stream (0%)" else "Decoding audio stream (0%)",
                 activeFormatLabel = settings.format.shortLabel,
                 decodePercent = 0,
                 encodePercent = 0,
@@ -740,6 +955,13 @@ class ConverterViewModel(application: Application) : AndroidViewModel(applicatio
                     }
                 }
             )
+            // Clean up older temporary encoded file when re-encoding the same input
+            if (previousOutputFile != null && previousOutputFile.absolutePath != result.outputFile.absolutePath) {
+                try {
+                    previousOutputFile.delete()
+                } catch (_: Exception) {
+                }
+            }
             val probedOutputDuration = withContext(Dispatchers.IO) {
                 probeFileDurationMs(result.outputFile.absolutePath)
             }
@@ -747,7 +969,7 @@ class ConverterViewModel(application: Application) : AndroidViewModel(applicatio
                 it.copy(
                     status = JobStatus.COMPLETED,
                     phase = ConversionPhase.COMPLETED,
-                    stageLabel = "Encoded",
+                    stageLabel = if (isExtract) "Extracted" else "Encoded",
                     decodePercent = 100,
                     encodePercent = 100,
                     output = result,
@@ -756,7 +978,7 @@ class ConverterViewModel(application: Application) : AndroidViewModel(applicatio
                     errorMessage = null
                 )
             }
-            showBanner("Encoded ${result.outputFilename}")
+            showBanner(if (isExtract) "Extracted ${result.outputFilename}" else "Encoded ${result.outputFilename}")
         } catch (ex: Exception) {
             updateItem(item.id) {
                 it.copy(
@@ -765,7 +987,11 @@ class ConverterViewModel(application: Application) : AndroidViewModel(applicatio
                     stageLabel = "Error",
                     decodePercent = 0,
                     encodePercent = 0,
-                    errorMessage = ex.message ?: "Unexpected on-device encoding error."
+                    errorMessage = ex.message ?: if (isExtract) {
+                        "Unexpected audio extraction error."
+                    } else {
+                        "Unexpected on-device encoding error."
+                    }
                 )
             }
         }

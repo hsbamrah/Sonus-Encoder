@@ -222,7 +222,7 @@ object NativeAndroidXheAacEncoder {
         val capability = probeDeviceSupport()
         if (!capability.isSupported || capability.codecName == null) {
             throw IllegalStateException(
-                "No native Android xHE-AAC (AACObjectXHE / AOT 42) MediaCodec encoder was found on this device. Switch the xHE-AAC v3 engine to exhale v1.2.2 for universal on-device encoding."
+                "No native Android xHE-AAC (AACObjectXHE / AOT 42) MediaCodec encoder was found on this device. Switch the xHE-AAC engine to exhale v1.2.2 for universal on-device encoding."
             )
         }
 

@@ -46,6 +46,48 @@ jobs:
             "cmake;3.22.1" \
             "ndk;27.0.12077973"
 
+      - name: Fetch Native Dependencies (Opus 1.6.1, ZenLib 0.4.41, MediaInfoLib 26.10)
+        shell: bash
+        run: |
+          set -euo pipefail
+          TP="app/src/main/cpp/third_party"
+          mkdir -p "$TP"
+
+          fetch_extract() {
+            local name="$1"
+            local dest="$2"
+            local primary="$3"
+            local fallback="$4"
+            if [ -d "$dest" ]; then
+              return 0
+            fi
+            local tmp_arc="$TP/.${name}.tar.gz"
+            local tmp_dir="$TP/.${name}_stage"
+            rm -rf "$tmp_arc" "$tmp_dir"
+            mkdir -p "$tmp_dir"
+            echo "Downloading $name..."
+            curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 30 -o "$tmp_arc" "$primary" || \
+              curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 30 -o "$tmp_arc" "$fallback"
+            tar -xzf "$tmp_arc" -C "$tmp_dir"
+            local top
+            top="$(find "$tmp_dir" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+            mv "$top" "$dest"
+            rm -rf "$tmp_arc" "$tmp_dir"
+          }
+
+          fetch_extract "opus-1.6.1" "$TP/opus" \
+            "https://downloads.xiph.org/releases/opus/opus-1.6.1.tar.gz" \
+            "https://github.com/xiph/opus/archive/refs/tags/v1.6.1.tar.gz"
+          [ -f "$TP/opus/package_version" ] || echo 'PACKAGE_VERSION="1.6.1"' > "$TP/opus/package_version"
+
+          fetch_extract "ZenLib-0.4.41" "$TP/ZenLib" \
+            "https://mediaarea.net/download/source/libzen/0.4.41/libzen_0.4.41.tar.gz" \
+            "https://github.com/MediaArea/ZenLib/archive/refs/tags/v0.4.41.tar.gz"
+
+          fetch_extract "MediaInfoLib-26.10" "$TP/MediaInfoLib" \
+            "https://mediaarea.net/download/source/libmediainfo/26.10/libmediainfo_26.10.tar.gz" \
+            "https://github.com/MediaArea/MediaInfoLib/archive/refs/tags/v26.10.tar.gz"
+
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:

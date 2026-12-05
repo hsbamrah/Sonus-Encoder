@@ -31,4 +31,21 @@ object SonusNativeEncoder {
     external fun nativeGetVersion(): String
 
     external fun nativeGetOpusVersion(): String
+
+    external fun nativeGetMediaInfoVersion(): String
+
+    external fun nativeInspectMediaInfoFile(
+        filePath: String,
+        displayName: String
+    ): String
+
+    external fun nativeInspectMediaInfoFd(
+        fd: Int,
+        displayName: String
+    ): String
+
+    external fun nativeInspectMediaInfoBytes(
+        data: ByteArray,
+        displayName: String
+    ): String
 }

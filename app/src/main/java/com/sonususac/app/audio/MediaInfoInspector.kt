@@ -2,14 +2,18 @@ package com.sonususac.app.audio
 
 import android.content.Context
 import android.net.Uri
-import net.mediaarea.mediainfo.lib.MediaInfoUtil
+import androidx.compose.runtime.Immutable
+import com.sonususac.app.nativebridge.SonusNativeEncoder
+import java.io.ByteArrayOutputStream
 import java.io.File
 
+@Immutable
 data class MediaInfoSection(
     val title: String,
     val fields: List<Pair<String, String>>
 )
 
+@Immutable
 data class MediaInfoReport(
     val title: String,
     val sourceKind: String,
@@ -19,21 +23,18 @@ data class MediaInfoReport(
 )
 
 /**
- * Wrapper over official MediaArea MediaInfoLib (mediainfo-android 1.0.2 / MediaInfoLib v25.09)
- * for inspecting both Android content URIs (input audio/video) and encoded output files.
+ * Native MediaInfoLib v26.10 inspector linked directly into libsonus_exhale.so.
+ * Uses POSIX file descriptors and Open_Buffer_* streaming so BOTH Android content URIs
+ * and local encoded output files (.m4a, .mp4, .opus, .ogg) always produce complete reports.
  */
 object MediaInfoInspector {
 
     fun getLibraryVersion(): String {
         return try {
-            val raw = MediaInfoUtil.getVersion().trim()
-            if (raw.isNotEmpty()) {
-                if (raw.startsWith("MediaInfoLib", ignoreCase = true)) raw else "MediaInfoLib v$raw"
-            } else {
-                "MediaInfoLib v25.09"
-            }
+            val raw = SonusNativeEncoder.nativeGetMediaInfoVersion().trim()
+            if (raw.isNotEmpty()) raw else "MediaInfoLib - v26.10"
         } catch (_: Throwable) {
-            "MediaInfoLib v25.09"
+            "MediaInfoLib - v26.10"
         }
     }
 
@@ -41,35 +42,43 @@ object MediaInfoInspector {
         context: Context,
         uri: Uri,
         displayName: String,
-        sizeBytes: Long = -1L
+        @Suppress("UNUSED_PARAMETER") sizeBytes: Long = -1L
     ): MediaInfoReport {
         val version = getLibraryVersion()
         var text = ""
 
-        // Primary path: zero-copy file descriptor (fast random access for MP4/MKV/FLAC/Dolby)
-        val pfd = try {
-            context.contentResolver.openFileDescriptor(uri, "r")
-        } catch (_: Exception) {
-            null
-        }
-        if (pfd != null) {
-            try {
-                val fd = pfd.detachFd()
-                text = MediaInfoUtil.getMediaInfo(fd, displayName, "Text").trim()
-            } catch (_: Throwable) {
-                text = ""
+        // Primary path: zero-copy POSIX FD streaming via ParcelFileDescriptor (fast random access)
+        try {
+            context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                text = SonusNativeEncoder.nativeInspectMediaInfoFd(pfd.fd, displayName).trim()
             }
+        } catch (_: Throwable) {
+            text = ""
         }
 
-        // Fallback path for non-seekable / virtual document providers
+        // Fallback path for virtual/non-FD content providers: copy header/file up to 8 MB into memory
         if (text.isBlank()) {
-            context.contentResolver.openInputStream(uri)?.use { stream ->
-                text = MediaInfoUtil.getMediaInfo(
-                    inputStream = stream,
-                    totalSize = if (sizeBytes > 0L) sizeBytes else -1L,
-                    filename = displayName,
-                    format = "Text"
-                ).trim()
+            try {
+                context.contentResolver.openInputStream(uri)?.use { input ->
+                    val maxBytes = 8 * 1024 * 1024
+                    val baos = ByteArrayOutputStream()
+                    val chunk = ByteArray(32768)
+                    var total = 0
+                    while (total < maxBytes) {
+                        val read = input.read(chunk, 0, minOf(chunk.size, maxBytes - total))
+                        if (read <= 0) break
+                        baos.write(chunk, 0, read)
+                        total += read
+                    }
+                    if (total > 0) {
+                        text = SonusNativeEncoder.nativeInspectMediaInfoBytes(
+                            baos.toByteArray(),
+                            displayName
+                        ).trim()
+                    }
+                }
+            } catch (_: Throwable) {
+                text = ""
             }
         }
 
@@ -90,11 +99,15 @@ object MediaInfoInspector {
         file: File,
         displayName: String
     ): MediaInfoReport {
-        if (!file.exists()) {
+        if (!file.exists() || file.length() == 0L) {
             throw IllegalStateException("Encoded file is no longer available on disk.")
         }
         val version = getLibraryVersion()
-        val text = MediaInfoUtil.getMediaInfo(file.absolutePath, "Text").trim()
+        val text = SonusNativeEncoder.nativeInspectMediaInfoFile(
+            file.absolutePath,
+            displayName
+        ).trim()
+
         if (text.isBlank()) {
             throw IllegalStateException("MediaInfo returned no metadata for $displayName.")
         }

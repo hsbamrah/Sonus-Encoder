@@ -3,9 +3,5 @@
 -keep interface com.sonususac.app.nativebridge.NativeProgressListener { *; }
 -keep class * implements com.sonususac.app.nativebridge.NativeProgressListener { *; }
 
-# Keep MediaInfoLib JNI wrapper classes & enums
--keep class net.mediaarea.mediainfo.lib.** { *; }
--keepclassmembers enum net.mediaarea.mediainfo.lib.MediaInfo$** {
-    public static **[] values();
-    public static ** valueOf(java.lang.String);
-}
+# Keep Media3 FFmpeg software decoder classes (loaded dynamically by DefaultRenderersFactory)
+-keep class androidx.media3.decoder.ffmpeg.** { *; }

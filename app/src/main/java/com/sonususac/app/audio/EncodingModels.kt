@@ -1,14 +1,15 @@
 package com.sonususac.app.audio
 
+import androidx.compose.runtime.Immutable
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
 enum class TargetFormat(val label: String, val shortLabel: String, val standard: String, val description: String) {
     XHE_AAC(
-        label = "xHE-AAC v3 (eSBR)",
-        shortLabel = "xHE-AAC v3",
+        label = "xHE-AAC (eSBR)",
+        shortLabel = "xHE-AAC",
         standard = "ISO/IEC 23003-3 eSBR",
-        description = "Extended HE-AAC v3 with enhanced Spectral Band Replication for low-to-mid bitrates."
+        description = "Extended HE-AAC with enhanced Spectral Band Replication for low-to-mid bitrates."
     ),
     USAC(
         label = "MPEG-D USAC",
@@ -18,9 +19,15 @@ enum class TargetFormat(val label: String, val shortLabel: String, val standard:
     ),
     OPUS(
         label = "Opus 1.6.1",
-        shortLabel = "Opus 1.6.1",
+        shortLabel = "Opus",
         standard = "RFC 6716 / 7845 libopus 1.6.1",
         description = "Open royalty-free hybrid SILK + CELT codec (libopus 1.6.1 VBR, complexity 10, 6–510 kbps)."
+    ),
+    EXTRACT(
+        label = "Extract Audio (No Re-encode)",
+        shortLabel = "Extract",
+        standard = "Lossless Stream Copy · Zero Re-encode",
+        description = "Extracts the original audio stream bit-for-bit out of MP4, MKV, MOV, WebM, or TS video containers with zero quality loss."
     )
 }
 
@@ -73,6 +80,7 @@ data class ConversionProgressUpdate(
     val encodePercent: Int
 )
 
+@Immutable
 data class ExhalePreset(
     val code: String,
     val stereoKbps: Int,
@@ -81,6 +89,7 @@ data class ExhalePreset(
     val usesEsbr: Boolean = false
 )
 
+@Immutable
 data class EncodingSettings(
     val format: TargetFormat = TargetFormat.XHE_AAC,
     val xheAacEngine: XheAacEngine = XheAacEngine.EXHALE,
@@ -91,6 +100,7 @@ data class EncodingSettings(
     val container: ContainerFormat = ContainerFormat.M4A
 )
 
+@Immutable
 data class ExhaleStats(
     val averageBitrateKbps: Double? = null,
     val integratedLoudnessLufs: Double? = null,
@@ -98,6 +108,7 @@ data class ExhaleStats(
     val rawLog: String = ""
 )
 
+@Immutable
 data class Mp4InspectionSummary(
     val majorBrand: String,
     val codecString: String,
@@ -389,6 +400,7 @@ object EncodingCatalog {
             TargetFormat.XHE_AAC -> "xheaac"
             TargetFormat.USAC -> "usac"
             TargetFormat.OPUS -> "opus"
+            TargetFormat.EXTRACT -> "extracted"
         }
         return "${base}_${tag}.${container.extension}"
     }

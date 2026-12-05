@@ -3,6 +3,7 @@
 #include <string>
 
 #include "exhale_bridge.h"
+#include "mediainfo_bridge.h"
 #include "opus_bridge.h"
 
 namespace {
@@ -119,4 +120,66 @@ Java_com_sonususac_app_nativebridge_SonusNativeEncoder_nativeGetOpusVersion(
 ) {
     const std::string ver = getSonusOpusVersion();
     return env->NewStringUTF(ver.c_str());
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_sonususac_app_nativebridge_SonusNativeEncoder_nativeGetMediaInfoVersion(
+    JNIEnv* env,
+    jobject /* thiz */
+) {
+    const std::string ver = getSonusMediaInfoVersion();
+    return env->NewStringUTF(ver.c_str());
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_sonususac_app_nativebridge_SonusNativeEncoder_nativeInspectMediaInfoFile(
+    JNIEnv* env,
+    jobject /* thiz */,
+    jstring jFilePath,
+    jstring jDisplayName
+) {
+    const std::string filePath = jstringToStdString(env, jFilePath);
+    const std::string displayName = jstringToStdString(env, jDisplayName);
+    const std::string report = inspectMediaInfoFilePath(filePath, displayName);
+    return env->NewStringUTF(report.c_str());
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_sonususac_app_nativebridge_SonusNativeEncoder_nativeInspectMediaInfoFd(
+    JNIEnv* env,
+    jobject /* thiz */,
+    jint jFd,
+    jstring jDisplayName
+) {
+    const std::string displayName = jstringToStdString(env, jDisplayName);
+    const std::string report = inspectMediaInfoFd(static_cast<int>(jFd), displayName);
+    return env->NewStringUTF(report.c_str());
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_sonususac_app_nativebridge_SonusNativeEncoder_nativeInspectMediaInfoBytes(
+    JNIEnv* env,
+    jobject /* thiz */,
+    jbyteArray jData,
+    jstring jDisplayName
+) {
+    if (jData == nullptr) {
+        return env->NewStringUTF("");
+    }
+    const jsize len = env->GetArrayLength(jData);
+    if (len <= 0) {
+        return env->NewStringUTF("");
+    }
+    jbyte* ptr = env->GetByteArrayElements(jData, nullptr);
+    if (ptr == nullptr) {
+        return env->NewStringUTF("");
+    }
+    const std::string displayName = jstringToStdString(env, jDisplayName);
+    const std::string report = inspectMediaInfoBytes(
+        reinterpret_cast<const uint8_t*>(ptr),
+        static_cast<size_t>(len),
+        displayName
+    );
+    env->ReleaseByteArrayElements(jData, ptr, JNI_ABORT);
+    return env->NewStringUTF(report.c_str());
 }

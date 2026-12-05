@@ -3,6 +3,7 @@ package com.sonususac.app.ui
 import android.content.Intent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.LinearEasing
@@ -17,6 +18,9 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -38,6 +42,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -59,6 +64,7 @@ import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Replay
 import androidx.compose.material.icons.rounded.SaveAlt
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Stop
@@ -132,16 +138,8 @@ fun ConverterScreen(viewModel: ConverterViewModel) {
     val state by viewModel.uiState.collectAsState()
     val context = LocalContext.current
     val colors = MaterialTheme.colorScheme
+    val queueListState = rememberLazyListState()
     var showAboutDialog by remember { mutableStateOf(false) }
-
-    val activeMediaInfo = state.activeMediaInfoPage
-    if (activeMediaInfo != null) {
-        MediaInfoScreen(
-            pageState = activeMediaInfo,
-            onBack = viewModel::closeMediaInfo
-        )
-        return
-    }
 
     val filePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenMultipleDocuments()
@@ -151,14 +149,17 @@ fun ConverterScreen(viewModel: ConverterViewModel) {
         }
     }
 
-    // Use "*/*" so Android SAF reliably lets users pick MKV, MP4, WebM, MOV, TS,
-    // Dolby AC-3 / E-AC-3 / AC-4, 5ch FLAC, WAV, MP3, OGG, and Opus across all OEM pickers.
+    // Use "*/*" so Android SAF reliably lets users pick MKV, MP4, WebM, MOV, TS, M2TS,
+    // DTS, Dolby AC-3 / E-AC-3 / TrueHD / AC-4, 5ch FLAC, WAV, MP3, OGG, and Opus.
     val openMediaPicker = {
         filePicker.launch(arrayOf("*/*"))
     }
 
-    val actionableCount = state.queue.count {
-        it.status == JobStatus.READY || it.status == JobStatus.ERROR
+    // Preserve the most recent MediaInfoPageState so the exit transition never flashes blank.
+    var lastMediaInfoPage by remember { mutableStateOf<MediaInfoPageState?>(null) }
+    val currentMediaInfo = state.activeMediaInfoPage
+    if (currentMediaInfo != null) {
+        lastMediaInfoPage = currentMediaInfo
     }
 
     if (showAboutDialog) {
@@ -168,70 +169,99 @@ fun ConverterScreen(viewModel: ConverterViewModel) {
         )
     }
 
-    Scaffold(
-        containerColor = colors.surface,
-        topBar = {
-            ExpressiveTopHeader(
-                formatBadge = state.settings.format.shortLabel,
-                onOpenAbout = { showAboutDialog = true }
-            )
-        },
-        floatingActionButtonPosition = FabPosition.Center,
-        floatingActionButton = {
-            ExpressiveFloatingToolbar(
-                actionableCount = actionableCount,
-                isBatchRunning = state.isBatchRunning,
-                onAddMedia = openMediaPicker,
-                onConvertAll = viewModel::convertAllReady
-            )
-        }
-    ) { innerPadding ->
-        LazyColumn(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(top = innerPadding.calculateTopPadding()),
-            contentPadding = PaddingValues(
-                start = 16.dp,
-                end = 16.dp,
-                top = 6.dp,
-                bottom = 120.dp
-            ),
-            verticalArrangement = Arrangement.spacedBy(16.dp)
-        ) {
-            if (state.statusBanner != null) {
-                item(key = "banner_${state.statusBannerId}") {
-                    SwipeableStatusBanner(
-                        bannerId = state.statusBannerId,
-                        message = state.statusBanner ?: "",
-                        onDismiss = viewModel::dismissStatusBanner
-                    )
-                }
+    AnimatedContent(
+        targetState = currentMediaInfo != null,
+        transitionSpec = {
+            if (targetState) {
+                (fadeIn(tween(220)) + slideInHorizontally(tween(240)) { it / 10 }) togetherWith
+                    fadeOut(tween(180))
+            } else {
+                fadeIn(tween(200)) togetherWith
+                    (fadeOut(tween(180)) + slideOutHorizontally(tween(220)) { it / 10 })
             }
-
-            // Expressive Encoding Settings Surface
-            item {
-                EncodingSettingsCard(
-                    settings = state.settings,
-                    bitrateInputText = state.bitrateInputText,
-                    androidXheAacCapability = viewModel.androidXheAacCapability,
-                    disabled = state.isBatchRunning,
-                    onSelectFormat = viewModel::selectFormat,
-                    onSelectXheAacEngine = viewModel::selectXheAacEngine,
-                    onSelectPreset = viewModel::selectPresetCode,
-                    onBitrateTextChanged = viewModel::updateManualBitrateText,
-                    onSelectSampleRate = viewModel::selectSampleRate,
-                    onSelectChannels = viewModel::selectChannels,
-                    onSelectContainer = viewModel::selectContainer,
-                    onReset = viewModel::resetSettings
+        },
+        label = "sonus_screen_transition"
+    ) { showingMediaInfo ->
+        if (showingMediaInfo) {
+            val pageToShow = currentMediaInfo ?: lastMediaInfoPage
+            if (pageToShow != null) {
+                MediaInfoScreen(
+                    pageState = pageToShow,
+                    onBack = viewModel::closeMediaInfo
                 )
             }
+        } else {
+            val isExtractMode = state.settings.format == TargetFormat.EXTRACT
+            val actionableCount = state.queue.count {
+                it.status == JobStatus.READY || it.status == JobStatus.ERROR
+            }
 
-            // Expressive Queue Section Header
-            item {
-                Row(
+            Scaffold(
+                containerColor = colors.surface,
+                topBar = {
+                    ExpressiveTopHeader(
+                        formatBadge = state.settings.format.shortLabel,
+                        onOpenAbout = { showAboutDialog = true }
+                    )
+                },
+                floatingActionButtonPosition = FabPosition.Center,
+                floatingActionButton = {
+                    ExpressiveFloatingToolbar(
+                        actionableCount = actionableCount,
+                        isBatchRunning = state.isBatchRunning,
+                        isExtractMode = isExtractMode,
+                        onAddMedia = openMediaPicker,
+                        onConvertAll = viewModel::convertAllReady
+                    )
+                }
+            ) { innerPadding ->
+                LazyColumn(
+                    state = queueListState,
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 4.dp, vertical = 2.dp),
+                        .fillMaxSize()
+                        .padding(top = innerPadding.calculateTopPadding()),
+                    contentPadding = PaddingValues(
+                        start = 16.dp,
+                        end = 16.dp,
+                        top = 6.dp,
+                        bottom = 120.dp
+                    ),
+                    verticalArrangement = Arrangement.spacedBy(16.dp)
+                ) {
+                    if (state.statusBanner != null) {
+                        item(key = "banner_${state.statusBannerId}", contentType = "banner") {
+                            SwipeableStatusBanner(
+                                bannerId = state.statusBannerId,
+                                message = state.statusBanner ?: "",
+                                onDismiss = viewModel::dismissStatusBanner
+                            )
+                        }
+                    }
+
+                    // Expressive Encoding Settings Surface
+                    item(key = "encoding_settings", contentType = "settings") {
+                        EncodingSettingsCard(
+                            settings = state.settings,
+                            bitrateInputText = state.bitrateInputText,
+                            androidXheAacCapability = viewModel.androidXheAacCapability,
+                            disabled = state.isBatchRunning,
+                            onSelectFormat = viewModel::selectFormat,
+                            onSelectXheAacEngine = viewModel::selectXheAacEngine,
+                            onSelectPreset = viewModel::selectPresetCode,
+                            onBitrateTextChanged = viewModel::updateManualBitrateText,
+                            onSelectSampleRate = viewModel::selectSampleRate,
+                            onSelectChannels = viewModel::selectChannels,
+                            onSelectContainer = viewModel::selectContainer,
+                            onReset = viewModel::resetSettings
+                        )
+                    }
+
+                    // Expressive Queue Section Header
+                    item(key = "queue_header", contentType = "queue_header") {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 4.dp, vertical = 2.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -260,7 +290,7 @@ fun ConverterScreen(viewModel: ConverterViewModel) {
                             shape = CircleShape
                         ) {
                             Text(
-                                text = "Encoding",
+                                text = if (isExtractMode) "Extracting" else "Encoding",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = colors.onPrimaryContainer,
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
@@ -271,7 +301,7 @@ fun ConverterScreen(viewModel: ConverterViewModel) {
             }
 
             if (state.queue.isEmpty()) {
-                item {
+                item(key = "empty_queue", contentType = "empty_state") {
                     Surface(
                         color = colors.surfaceContainerLow,
                         shape = RoundedCornerShape(28.dp),
@@ -308,7 +338,7 @@ fun ConverterScreen(viewModel: ConverterViewModel) {
                             )
                             Spacer(modifier = Modifier.height(6.dp))
                             Text(
-                                text = "Supports MP4, MKV, WebM, MOV video audio tracks, Dolby (AC-3, E-AC-3, AC-4), 5ch/24-bit FLAC, WAV, MP3, OGG, Opus, and M4A.",
+                                text = "Supports MP4, MKV, M2TS, WebM, MOV video audio tracks (re-encode or lossless extract), DTS / DTS-HD, Dolby (AC-3, E-AC-3, TrueHD, AC-4), 5ch/24-bit FLAC, ALAC, WAV, MP3, OGG, and Opus — or share any file directly from another app.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = colors.onSurfaceVariant
                             )
@@ -316,11 +346,17 @@ fun ConverterScreen(viewModel: ConverterViewModel) {
                     }
                 }
             } else {
-                items(state.queue, key = { it.id }) { item ->
+                items(
+                    items = state.queue,
+                    key = { it.id },
+                    contentType = { "queue_item" }
+                ) { item ->
                     val isInputActive = state.activePlaybackKey == "${item.id}:input"
                     val isOutputActive = state.activePlaybackKey == "${item.id}:output"
                     QueueItemCard(
                         item = item,
+                        currentTargetLabel = state.settings.format.shortLabel,
+                        isExtractMode = isExtractMode,
                         disabled = state.isBatchRunning,
                         isInputPlaying = isInputActive && !state.isPlaybackPaused,
                         isInputActive = isInputActive,
@@ -339,13 +375,15 @@ fun ConverterScreen(viewModel: ConverterViewModel) {
                         onShare = {
                             viewModel.shareIntentFor(item.id)?.let { shareIntent ->
                                 context.startActivity(
-                                    Intent.createChooser(shareIntent, "Share encoded audio")
+                                    Intent.createChooser(shareIntent, "Share audio file")
                                 )
                             }
                         }
                     )
                 }
             }
+        }
+    }
         }
     }
 }
@@ -547,15 +585,15 @@ private fun AboutEncodersDialog(
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Text(
-                    text = "100% on-device audio & video-stream encoding engine built with C++11 NDK and native MediaInfo inspection.",
+                    text = "100% on-device audio & video-stream encoding engine built with C++17 NDK, FFmpeg software decoders, and native MediaInfo inspection.",
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.onSurfaceVariant
                 )
 
                 AboutCodecCard(
-                    title = "xHE-AAC v3 (eSBR)",
+                    title = "xHE-AAC (eSBR)",
                     version = versions.exhaleVersion,
-                    detail = "ISO/IEC 23003-3 Extended HE-AAC v3 · mp4a.40.42 (AOT 42) · $nativeXheStatus"
+                    detail = "ISO/IEC 23003-3 Extended HE-AAC · mp4a.40.42 (AOT 42) · $nativeXheStatus"
                 )
                 AboutCodecCard(
                     title = "MPEG-D USAC",
@@ -568,9 +606,19 @@ private fun AboutEncodersDialog(
                     detail = "RFC 6716 / RFC 7845 hybrid SILK + CELT · VBR Complexity 10 (6–510 kbps) · .opus / .ogg"
                 )
                 AboutCodecCard(
+                    title = "Software Audio Decoders",
+                    version = versions.ffmpegVersion,
+                    detail = "On-device software decoding & playback for DTS / DTS-HD, Dolby Digital (AC-3), E-AC-3, TrueHD, MLP, 5ch/24-bit FLAC, ALAC, MP3 & AAC"
+                )
+                AboutCodecCard(
                     title = "MediaInfo",
                     version = versions.mediaInfoVersion,
-                    detail = "Official MediaArea MediaInfoLib (mediainfo-android 1.0.2) · Full container, video, Dolby AC-3/E-AC-3/AC-4, FLAC & audio stream inspector"
+                    detail = "Official MediaArea MediaInfoLib v26.10 compiled natively · Full container, video, DTS, Dolby & audio stream inspector"
+                )
+                AboutCodecCard(
+                    title = "Lossless Stream Extractor",
+                    version = "Bit-for-Bit Container Demuxer",
+                    detail = "Extracts original AAC, Opus, AC-3, E-AC-3, AC-4, TrueHD, DTS, FLAC & MP3 audio streams out of MP4, MKV, MOV, WebM & TS videos with zero re-encoding"
                 )
             }
         },
@@ -629,6 +677,7 @@ private fun AboutCodecCard(
 private fun ExpressiveFloatingToolbar(
     actionableCount: Int,
     isBatchRunning: Boolean,
+    isExtractMode: Boolean,
     onAddMedia: () -> Unit,
     onConvertAll: () -> Unit
 ) {
@@ -689,7 +738,7 @@ private fun ExpressiveFloatingToolbar(
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        text = "Encoding...",
+                        text = if (isExtractMode) "Extracting..." else "Encoding...",
                         style = MaterialTheme.typography.labelLarge
                     )
                 } else {
@@ -699,8 +748,9 @@ private fun ExpressiveFloatingToolbar(
                         modifier = Modifier.size(18.dp)
                     )
                     Spacer(modifier = Modifier.width(6.dp))
+                    val baseAction = if (isExtractMode) "Extract" else "Convert"
                     Text(
-                        text = if (actionableCount > 0) "Convert ($actionableCount)" else "Convert",
+                        text = if (actionableCount > 0) "$baseAction ($actionableCount)" else baseAction,
                         style = MaterialTheme.typography.labelLarge
                     )
                 }
@@ -726,7 +776,6 @@ private fun EncodingSettingsCard(
     onReset: () -> Unit
 ) {
     val colors = MaterialTheme.colorScheme
-    val semantic = LocalSonusSemanticColors.current
     val isAndroidNativeXhe = EncodingCatalog.isAndroidNativeXheAac(settings)
     val presets = EncodingCatalog.presetsFor(settings)
     val activePreset = EncodingCatalog.presetForCode(settings)
@@ -858,50 +907,36 @@ private fun EncodingSettingsCard(
                     )
                     Spacer(modifier = Modifier.height(8.dp))
 
-                    if (isAndroidNativeXhe) {
-                        val supported = androidXheAacCapability.isSupported
-                        Surface(
-                            color = if (supported) semantic.successContainer else colors.errorContainer,
-                            shape = RoundedCornerShape(16.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Icon(
-                                    imageVector = if (supported) Icons.Rounded.CheckCircle else Icons.Rounded.ErrorOutline,
-                                    contentDescription = null,
-                                    tint = if (supported) semantic.success else colors.onErrorContainer,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(
-                                    text = if (supported) {
-                                        val hwTag = if (androidXheAacCapability.isHardwareAccelerated) "HW" else "Codec2"
-                                        "Native ${androidXheAacCapability.codecName ?: "xHE-AAC"} ($hwTag) · Android Guide: 12–400 kbps, 44.1/48 kHz, Mono/Stereo"
-                                    } else {
-                                        "No native Android xHE-AAC (AOT 42) encoder found on this device. Switch to exhale v1.2.2 for universal on-device encoding."
-                                    },
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = if (supported) semantic.onSuccessContainer else colors.onErrorContainer
-                                )
-                            }
+                    val engineDescription = if (isAndroidNativeXhe) {
+                        if (androidXheAacCapability.isSupported) {
+                            val hwTag = if (androidXheAacCapability.isHardwareAccelerated) "HW" else "Codec2"
+                            "Platform MediaCodec ${androidXheAacCapability.codecName ?: "xHE-AAC"} ($hwTag) — 12–400 kbps, 44.1/48 kHz, Mono & Stereo per Android Developers Guide."
+                        } else {
+                            "Platform MediaCodec xHE-AAC (AOT 42, 12–400 kbps, 44.1/48 kHz, Mono/Stereo). No native xHE-AAC encoder was detected on this Android version; use exhale v1.2.2 for universal on-device encoding."
                         }
                     } else {
-                        Text(
-                            text = "Built-in C++11 NDK exhale v1.2.2 eSBR encoder — works on every Android 8+ device (Mono, Stereo & 5.1).",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = colors.onSurfaceVariant
-                        )
+                        "Built-in C++ NDK exhale v1.2.2 eSBR encoder — works on every Android 8+ device (Mono, Stereo & 5.1)."
                     }
+
+                    Text(
+                        text = engineDescription,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.onSurfaceVariant
+                    )
                 }
             }
 
-            Spacer(modifier = Modifier.height(18.dp))
+            // Encoding controls (hidden when Extract lossless stream copy is selected)
+            AnimatedVisibility(
+                visible = settings.format != TargetFormat.EXTRACT,
+                enter = expandVertically(animationSpec = SonusMotion.ExpandExpressive) + fadeIn(tween(180)),
+                exit = shrinkVertically(animationSpec = SonusMotion.ExpandExpressive) + fadeOut(tween(140))
+            ) {
+                Column {
+                    Spacer(modifier = Modifier.height(18.dp))
 
-            // Target Bitrate Section (manual pill input + tactile slider + morphing presets)
-            Row(
+                    // Target Bitrate Section (manual pill input + tactile slider + morphing presets)
+                    Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
@@ -1187,6 +1222,8 @@ private fun EncodingSettingsCard(
                 enabled = !disabled,
                 onSelect = onSelectContainer
             )
+                }
+            }
 
             Spacer(modifier = Modifier.height(16.dp))
 
@@ -1200,40 +1237,57 @@ private fun EncodingSettingsCard(
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    SpecReadoutRow(
-                        label = "Codec & Engine",
-                        value = when {
-                            settings.format == TargetFormat.OPUS -> "opus (libopus 1.6.1)"
-                            isAndroidNativeXhe -> "mp4a.40.42 · Android MediaCodec"
-                            else -> "mp4a.40.42 · exhale v1.2.2"
-                        }
-                    )
-                    HorizontalDivider(color = colors.onTertiaryContainer.copy(alpha = 0.12f))
-                    SpecReadoutRow(
-                        label = "Effective Target",
-                        value = when {
-                            settings.format == TargetFormat.OPUS ->
-                                "$effectiveTargetKbps kbps · VBR C10"
-
-                            isAndroidNativeXhe ->
-                                "$effectiveTargetKbps kbps · Native AOT 42"
-
-                            else ->
-                                "$effectiveTargetKbps kbps · Preset ${activePreset.code.uppercase(Locale.US)}"
-                        }
-                    )
-                    HorizontalDivider(color = colors.onTertiaryContainer.copy(alpha = 0.12f))
-                    SpecReadoutRow(
-                        label = "Resampling",
-                        value = "${
-                            when {
-                                settings.sampleRate == SampleRateOption.AUTO && settings.format == TargetFormat.OPUS -> "Auto (48 kHz)"
-                                settings.sampleRate == SampleRateOption.AUTO && isAndroidNativeXhe -> "Auto (44.1/48 kHz)"
-                                settings.sampleRate == SampleRateOption.AUTO -> "Match Source"
-                                else -> settings.sampleRate.label
+                    if (settings.format == TargetFormat.EXTRACT) {
+                        SpecReadoutRow(
+                            label = "Mode",
+                            value = "Lossless Stream Copy (Zero Re-encode)"
+                        )
+                        HorizontalDivider(color = colors.onTertiaryContainer.copy(alpha = 0.12f))
+                        SpecReadoutRow(
+                            label = "Supported Tracks",
+                            value = "AAC, Opus, AC-3, E-AC-3, AC-4, TrueHD, DTS, FLAC, MP3"
+                        )
+                        HorizontalDivider(color = colors.onTertiaryContainer.copy(alpha = 0.12f))
+                        SpecReadoutRow(
+                            label = "Output Format",
+                            value = "Auto-matched (.m4a, .opus, .ac3, .eac3, .dts, .flac...)"
+                        )
+                    } else {
+                        SpecReadoutRow(
+                            label = "Codec & Engine",
+                            value = when {
+                                settings.format == TargetFormat.OPUS -> "opus (libopus 1.6.1)"
+                                isAndroidNativeXhe -> "mp4a.40.42 · Android MediaCodec"
+                                else -> "mp4a.40.42 · exhale v1.2.2"
                             }
-                        } · ${settings.channels.label}"
-                    )
+                        )
+                        HorizontalDivider(color = colors.onTertiaryContainer.copy(alpha = 0.12f))
+                        SpecReadoutRow(
+                            label = "Effective Target",
+                            value = when {
+                                settings.format == TargetFormat.OPUS ->
+                                    "$effectiveTargetKbps kbps · VBR C10"
+
+                                isAndroidNativeXhe ->
+                                    "$effectiveTargetKbps kbps · Native AOT 42"
+
+                                else ->
+                                    "$effectiveTargetKbps kbps · Preset ${activePreset.code.uppercase(Locale.US)}"
+                            }
+                        )
+                        HorizontalDivider(color = colors.onTertiaryContainer.copy(alpha = 0.12f))
+                        SpecReadoutRow(
+                            label = "Resampling",
+                            value = "${
+                                when {
+                                    settings.sampleRate == SampleRateOption.AUTO && settings.format == TargetFormat.OPUS -> "Auto (48 kHz)"
+                                    settings.sampleRate == SampleRateOption.AUTO && isAndroidNativeXhe -> "Auto (44.1/48 kHz)"
+                                    settings.sampleRate == SampleRateOption.AUTO -> "Match Source"
+                                    else -> settings.sampleRate.label
+                                }
+                            } · ${settings.channels.label}"
+                        )
+                    }
                 }
             }
         }
@@ -1416,6 +1470,8 @@ private fun SpecReadoutRow(label: String, value: String) {
 @Composable
 private fun QueueItemCard(
     item: AudioQueueItem,
+    currentTargetLabel: String,
+    isExtractMode: Boolean,
     disabled: Boolean,
     isInputPlaying: Boolean,
     isInputActive: Boolean,
@@ -1482,9 +1538,10 @@ private fun QueueItemCard(
                 }
             }
 
-            // Live Moving Material 3 Expressive Wavy Progress Bars (Decoding + Encoding)
+            // Live Moving Material 3 Expressive Wavy Progress Bars (Decoding + Encoding, or Stream Extraction)
             if (item.status == JobStatus.PROCESSING) {
                 val formatName = item.activeFormatLabel ?: "Audio"
+                val isExtractingJob = formatName == TargetFormat.EXTRACT.shortLabel
                 val decodeDone = item.decodePercent >= 100 ||
                     item.phase == ConversionPhase.ENCODING ||
                     item.phase == ConversionPhase.INSPECTING
@@ -1501,27 +1558,42 @@ private fun QueueItemCard(
                         modifier = Modifier.padding(14.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        StageProgressRow(
-                            label = if (decodeDone) "Decoded PCM" else "Decoding Audio Stream",
-                            percent = if (decodeDone) 100 else item.decodePercent.coerceIn(0, 100),
-                            isActive = item.phase == ConversionPhase.DECODING,
-                            isComplete = decodeDone
-                        )
-                        StageProgressRow(
-                            label = when {
-                                item.phase == ConversionPhase.DECODING -> "Encoding $formatName (Queued)"
-                                item.phase == ConversionPhase.INSPECTING -> "Verifying Bitstream"
-                                else -> "Encoding $formatName"
-                            },
-                            percent = if (encodeDone) 100 else item.encodePercent.coerceIn(0, 100),
-                            isActive = item.phase == ConversionPhase.ENCODING || item.phase == ConversionPhase.INSPECTING,
-                            isComplete = encodeDone
-                        )
+                        if (isExtractingJob) {
+                            val pct = maxOf(item.decodePercent, item.encodePercent).coerceIn(0, 100)
+                            StageProgressRow(
+                                label = if (item.phase == ConversionPhase.INSPECTING) {
+                                    "Finalizing Extracted Stream"
+                                } else {
+                                    "Extracting Original Audio Stream"
+                                },
+                                percent = if (item.phase == ConversionPhase.INSPECTING) 100 else pct,
+                                isActive = true,
+                                isComplete = item.phase == ConversionPhase.INSPECTING
+                            )
+                        } else {
+                            StageProgressRow(
+                                label = if (decodeDone) "Decoded PCM" else "Decoding Audio Stream",
+                                percent = if (decodeDone) 100 else item.decodePercent.coerceIn(0, 100),
+                                isActive = item.phase == ConversionPhase.DECODING,
+                                isComplete = decodeDone
+                            )
+                            StageProgressRow(
+                                label = when {
+                                    item.phase == ConversionPhase.DECODING -> "Encoding $formatName (Queued)"
+                                    item.phase == ConversionPhase.INSPECTING -> "Verifying Bitstream"
+                                    else -> "Encoding $formatName"
+                                },
+                                percent = if (encodeDone) 100 else item.encodePercent.coerceIn(0, 100),
+                                isActive = item.phase == ConversionPhase.ENCODING || item.phase == ConversionPhase.INSPECTING,
+                                isComplete = encodeDone
+                            )
+                        }
                     }
                 }
             }
 
-            if (item.status == JobStatus.ERROR && item.errorMessage != null) {
+            val errMsg = item.errorMessage
+            if (item.status == JobStatus.ERROR && errMsg != null) {
                 Spacer(modifier = Modifier.height(10.dp))
                 Surface(
                     color = colors.errorContainer,
@@ -1540,7 +1612,7 @@ private fun QueueItemCard(
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = item.errorMessage,
+                            text = errMsg,
                             style = MaterialTheme.typography.bodySmall,
                             color = colors.onErrorContainer
                         )
@@ -1581,14 +1653,18 @@ private fun QueueItemCard(
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
-                        text = if (item.status == JobStatus.ERROR) "Retry" else "Convert",
+                        text = when {
+                            item.status == JobStatus.ERROR -> "Retry"
+                            isExtractMode -> "Extract"
+                            else -> "Convert"
+                        },
                         style = MaterialTheme.typography.labelLarge
                     )
                 }
             }
 
-            if (item.status == JobStatus.COMPLETED && item.output != null) {
-                val out = item.output
+            val out = item.output
+            if (item.status == JobStatus.COMPLETED && out != null) {
                 val savingsPct = if (out.inputSizeBytes > 0) {
                     ((1.0 - out.outputSizeBytes.toDouble() / out.inputSizeBytes.toDouble()) * 100.0)
                         .roundToInt()
@@ -1654,7 +1730,12 @@ private fun QueueItemCard(
                                     append(" (${out.inspection.opusVendor ?: "libopus 1.6.1"} verified)")
                                 }
                                 append(" · ${out.encoderEngineLabel}")
-                                append(" · ${out.resolvedSampleRateHz / 1000.0} kHz · ${out.resolvedChannels}ch")
+                                if (out.resolvedSampleRateHz > 0) {
+                                    append(" · ${out.resolvedSampleRateHz / 1000.0} kHz")
+                                }
+                                if (out.resolvedChannels > 0) {
+                                    append(" · ${out.resolvedChannels}ch")
+                                }
                             },
                             style = MaterialTheme.typography.labelSmall,
                             color = colors.onSurfaceVariant
@@ -1697,13 +1778,13 @@ private fun QueueItemCard(
 
                 Spacer(modifier = Modifier.height(10.dp))
                 FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Button(
                         onClick = onSave,
                         shape = CircleShape,
-                        contentPadding = PaddingValues(horizontal = 18.dp, vertical = 10.dp),
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = colors.primary,
                             contentColor = colors.onPrimary
@@ -1716,14 +1797,14 @@ private fun QueueItemCard(
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = if (item.savedLocation != null) "Saved" else "Save to Music",
+                            text = if (item.savedLocation != null) "Saved" else "Save",
                             style = MaterialTheme.typography.labelLarge
                         )
                     }
                     FilledTonalButton(
                         onClick = onShare,
                         shape = CircleShape,
-                        contentPadding = PaddingValues(horizontal = 18.dp, vertical = 10.dp),
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
                         colors = ButtonDefaults.filledTonalButtonColors(
                             containerColor = colors.secondaryContainer,
                             contentColor = colors.onSecondaryContainer
@@ -1737,6 +1818,27 @@ private fun QueueItemCard(
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
                             text = "Share",
+                            style = MaterialTheme.typography.labelLarge
+                        )
+                    }
+                    FilledTonalButton(
+                        onClick = onConvert,
+                        enabled = !disabled,
+                        shape = CircleShape,
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = colors.tertiaryContainer,
+                            contentColor = colors.onTertiaryContainer
+                        )
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Replay,
+                            contentDescription = "Re-encode input with current settings",
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = if (isExtractMode) "Extract Audio" else "Re-encode ($currentTargetLabel)",
                             style = MaterialTheme.typography.labelLarge
                         )
                     }
@@ -2011,16 +2113,21 @@ private fun ExpressiveWavyProgressIndicator(
     trackColor: Color,
     modifier: Modifier = Modifier
 ) {
-    val infiniteTransition = rememberInfiniteTransition(label = "expressive_wave")
-    val wavePhase by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = (2.0 * PI).toFloat(),
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1050, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "wave_phase"
-    )
+    val wavePhase = if (isWaving) {
+        val infiniteTransition = rememberInfiniteTransition(label = "expressive_wave")
+        val animated by infiniteTransition.animateFloat(
+            initialValue = 0f,
+            targetValue = (2.0 * PI).toFloat(),
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 1050, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "wave_phase"
+        )
+        animated
+    } else {
+        0f
+    }
     val waveAmplitudeFactor by animateFloatAsState(
         targetValue = if (isWaving) 1f else 0f,
         animationSpec = SonusMotion.ProgressSpring,
@@ -2038,7 +2145,6 @@ private fun ExpressiveWavyProgressIndicator(
         val inactiveStartX = if (clamped > 0.005f) activeEndX + gapPx else halfStroke
         val trackEndX = size.width - halfStroke
 
-        // 1. Inactive rounded track
         if (inactiveStartX < trackEndX) {
             drawLine(
                 color = trackColor,
@@ -2049,7 +2155,6 @@ private fun ExpressiveWavyProgressIndicator(
             )
         }
 
-        // 2. M3 Expressive stop indicator dot at track end when incomplete
         if (clamped < 0.985f) {
             drawCircle(
                 color = activeColor,
@@ -2058,7 +2163,6 @@ private fun ExpressiveWavyProgressIndicator(
             )
         }
 
-        // 3. Active sinusoidal wave (or crisp straight line at 100% / idle)
         if (clamped > 0.005f) {
             val amplitudePx = 2.8.dp.toPx() * waveAmplitudeFactor
             val wavelengthPx = 22.dp.toPx()
