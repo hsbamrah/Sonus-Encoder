@@ -28,9 +28,23 @@ object SonusNativeEncoder {
         progressListener: NativeProgressListener? = null
     ): NativeEncodeResult
 
+    external fun nativeEncodeMp3Wav(
+        bitrateKbps: Int,
+        inputWavPath: String,
+        outputMp3Path: String,
+        title: String,
+        artist: String,
+        album: String,
+        year: String,
+        genre: String,
+        progressListener: NativeProgressListener? = null
+    ): NativeEncodeResult
+
     external fun nativeGetVersion(): String
 
     external fun nativeGetOpusVersion(): String
+
+    external fun nativeGetLameVersion(): String
 
     external fun nativeGetMediaInfoVersion(): String
 

@@ -3,6 +3,7 @@
 #include <string>
 
 #include "exhale_bridge.h"
+#include "lame_bridge.h"
 #include "mediainfo_bridge.h"
 #include "opus_bridge.h"
 
@@ -105,6 +106,40 @@ Java_com_sonususac_app_nativebridge_SonusNativeEncoder_nativeEncodeOpusWav(
     return makeNativeResult(env, result.exitCode, result.log);
 }
 
+extern "C" JNIEXPORT jobject JNICALL
+Java_com_sonususac_app_nativebridge_SonusNativeEncoder_nativeEncodeMp3Wav(
+    JNIEnv* env,
+    jobject /* thiz */,
+    jint jBitrateKbps,
+    jstring jInputWavPath,
+    jstring jOutputMp3Path,
+    jstring jTitle,
+    jstring jArtist,
+    jstring jAlbum,
+    jstring jYear,
+    jstring jGenre,
+    jobject jProgressListener
+) {
+    const std::string inputWavPath = jstringToStdString(env, jInputWavPath);
+    const std::string outputMp3Path = jstringToStdString(env, jOutputMp3Path);
+    LameId3Tags tags;
+    tags.title = jstringToStdString(env, jTitle);
+    tags.artist = jstringToStdString(env, jArtist);
+    tags.album = jstringToStdString(env, jAlbum);
+    tags.year = jstringToStdString(env, jYear);
+    tags.genre = jstringToStdString(env, jGenre);
+    const std::function<void(int)> progressCb = makeJniProgressCallback(env, jProgressListener);
+
+    const LameBridgeResult result = runLameMp3Encode(
+        static_cast<int>(jBitrateKbps),
+        inputWavPath,
+        outputMp3Path,
+        tags,
+        progressCb
+    );
+    return makeNativeResult(env, result.exitCode, result.log);
+}
+
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_sonususac_app_nativebridge_SonusNativeEncoder_nativeGetVersion(
     JNIEnv* env,
@@ -119,6 +154,15 @@ Java_com_sonususac_app_nativebridge_SonusNativeEncoder_nativeGetOpusVersion(
     jobject /* thiz */
 ) {
     const std::string ver = getSonusOpusVersion();
+    return env->NewStringUTF(ver.c_str());
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_sonususac_app_nativebridge_SonusNativeEncoder_nativeGetLameVersion(
+    JNIEnv* env,
+    jobject /* thiz */
+) {
+    const std::string ver = getSonusLameVersion();
     return env->NewStringUTF(ver.c_str());
 }
 

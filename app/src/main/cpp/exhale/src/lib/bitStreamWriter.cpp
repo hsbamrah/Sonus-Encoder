@@ -1006,8 +1006,9 @@ unsigned BitStreamWriter::createAudioConfig (const char samplingFrequencyIndex, 
     }
   } // for el
 
-  m_auBitStream.write (loudnessInfo > 0 ? 1 : 0, 1); // ..ConfigExtensionPresent
-  if (loudnessInfo > 0) // ISO 23003-4: loudnessInfo()
+  const bool hasLoudnessExt = ((loudnessInfo & 0x3FFFFFFFu) > 0u);
+  m_auBitStream.write (hasLoudnessExt ? 1 : 0, 1); // ..ConfigExtensionPresent
+  if (hasLoudnessExt) // ISO 23003-4: loudnessInfo()
   {
     const unsigned methodDefinition = (loudnessInfo >> 14) & 0xF;
     const unsigned methodValueBits  = (methodDefinition == 7 ? 5 : (methodDefinition == 8 ? 2 : 8));

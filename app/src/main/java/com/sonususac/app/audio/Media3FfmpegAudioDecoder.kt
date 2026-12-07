@@ -38,7 +38,6 @@ import androidx.media3.extractor.PositionHolder
 import androidx.media3.extractor.SeekMap
 import androidx.media3.extractor.TrackOutput
 import java.io.BufferedOutputStream
-import java.io.ByteArrayOutputStream
 import java.io.EOFException
 import java.io.File
 import java.io.FileInputStream
@@ -50,7 +49,7 @@ import java.util.ArrayDeque
 
 /**
  * Fast, single-FD buffered random-access Media3 DataSource backed by ParcelFileDescriptor + FileChannel.
- * Eliminates repeated ContentResolver open/close overhead during MP4/MKV chunk seeks (10x-50x faster).
+ * Uses a 1 MB read-ahead buffer to minimize syscalls when demuxing large multi-gigabyte MKV/MP4 video files.
  */
 @OptIn(UnstableApi::class)
 internal class BufferedFdDataSource(
@@ -61,12 +60,14 @@ internal class BufferedFdDataSource(
     private val fis = FileInputStream(pfd.fileDescriptor)
     private val channel: FileChannel = fis.channel
     private val totalSize: Long = try {
-        channel.size()
+        channel.size().takeIf { it > 0L }
+            ?: pfd.statSize.takeIf { it > 0L }
+            ?: C.LENGTH_UNSET.toLong()
     } catch (_: Exception) {
         pfd.statSize.takeIf { it > 0L } ?: C.LENGTH_UNSET.toLong()
     }
 
-    private val readBuffer = ByteArray(256 * 1024)
+    private val readBuffer = ByteArray(1024 * 1024) // 1 MB read-ahead for fast large-file throughput
     private var bufStartOffset = -1L
     private var bufLen = 0
     private var currentPos = 0L
@@ -104,7 +105,7 @@ internal class BufferedFdDataSource(
             length
         }
 
-        // Serve from 256 KB read-ahead buffer whenever currentPos falls inside it
+        // Serve from 1 MB read-ahead buffer whenever currentPos falls inside it
         if (bufStartOffset < 0L || currentPos < bufStartOffset || currentPos >= bufStartOffset + bufLen) {
             channel.position(currentPos)
             val bb = ByteBuffer.wrap(readBuffer)
@@ -136,7 +137,6 @@ internal class BufferedFdDataSource(
     override fun getUri(): Uri = sourceUri
 
     override fun close() {
-        // Keep the underlying FD open across extractor seeks; actual release happens in release()
         if (opened) {
             opened = false
             transferEnded()
@@ -157,12 +157,12 @@ internal class BufferedFdDataSource(
 }
 
 /**
- * Pure software audio demuxer & decoder powered by AndroidX Media3 1.9.0 + Jellyfin's
+ * High-speed software audio demuxer & decoder powered by AndroidX Media3 1.9.0 + Jellyfin's
  * FFmpeg decoder extension (libffmpegJNI.so).
  *
- * Decodes DTS, DTS-HD, DTS-UHD, Dolby Digital (AC-3), Dolby Digital Plus (E-AC-3 / Atmos JOC),
- * Dolby TrueHD, MLP, 5ch/6ch/8ch/24-bit FLAC, ALAC, AAC, and MP3 inside MKV, MP4, MOV,
- * MPEG-TS, M2TS, OGG, or raw audio files on ANY Android device with zero OEM codec dependencies.
+ * Uses a clean 2-pass extractor (fresh pass-2 extractor from byte 0), strict trailing-offset
+ * preservation for Matroska lacing / MPEG-TS, 1 MB read-ahead I/O, and zero-allocation
+ * float/downmix PCM16 packing for fast decoding of large audio/video files.
  */
 @OptIn(UnstableApi::class)
 object Media3FfmpegAudioDecoder {
@@ -180,8 +180,19 @@ object Media3FfmpegAudioDecoder {
             null
         }
         if (pfd != null) {
-            val fast = BufferedFdDataSource(pfd, sourceUri)
-            return fast to { fast.release() }
+            try {
+                val fast = BufferedFdDataSource(pfd, sourceUri)
+                // Verify the descriptor is genuinely seekable with known positive size (not a pipe/virtual stream)
+                if (fast.seekTo(0L) > 0L) {
+                    return fast to { fast.release() }
+                }
+                fast.release()
+            } catch (_: Exception) {
+                try {
+                    pfd.close()
+                } catch (_: Exception) {
+                }
+            }
         }
         val fallback = DefaultDataSource.Factory(context).createDataSource()
         return fallback to {
@@ -194,20 +205,23 @@ object Media3FfmpegAudioDecoder {
 
     private class BufferingTrackOutput(
         val trackId: Int,
-        val trackType: Int,
-        private val onFormatReady: (Int, Format) -> Unit,
         private val isSelectedTrack: (Int) -> Boolean,
         private val packetQueue: ArrayDeque<QueuedPacket>
     ) : TrackOutput {
-        private val staging = ByteArrayOutputStream(16384)
-        private val scratch = ByteArray(65536)
-        var format: Format? = null
-            private set
+        private var stagingBuf = ByteArray(32768)
+        private var stagingLen = 0
+        private val skipScratch = ByteArray(65536)
 
-        override fun format(format: Format) {
-            this.format = format
-            onFormatReady(trackId, format)
+        private fun ensureStaging(extra: Int) {
+            val needed = stagingLen + extra
+            if (needed > stagingBuf.size) {
+                var nextCap = stagingBuf.size * 2
+                while (nextCap < needed) nextCap *= 2
+                stagingBuf = stagingBuf.copyOf(nextCap)
+            }
         }
+
+        override fun format(format: Format) {}
 
         override fun sampleData(
             input: DataReader,
@@ -215,7 +229,6 @@ object Media3FfmpegAudioDecoder {
             allowEndOfInput: Boolean,
             sampleDataPart: Int
         ): Int {
-            // Fast skip unselected tracks (e.g., gigabytes of video frames in MKV/MP4!)
             if (!isSelectedTrack(trackId)) {
                 if (input is ExtractorInput) {
                     val skipped = input.skip(length)
@@ -225,8 +238,8 @@ object Media3FfmpegAudioDecoder {
                     }
                     return skipped
                 }
-                val toDiscard = minOf(length, scratch.size)
-                val discarded = input.read(scratch, 0, toDiscard)
+                val toDiscard = minOf(length, skipScratch.size)
+                val discarded = input.read(skipScratch, 0, toDiscard)
                 if (discarded == C.RESULT_END_OF_INPUT) {
                     if (allowEndOfInput) return C.RESULT_END_OF_INPUT
                     throw EOFException()
@@ -234,22 +247,23 @@ object Media3FfmpegAudioDecoder {
                 return discarded
             }
 
-            val toRead = minOf(length, scratch.size)
-            val bytesRead = input.read(scratch, 0, toRead)
+            ensureStaging(length)
+            val bytesRead = input.read(stagingBuf, stagingLen, length)
             if (bytesRead == C.RESULT_END_OF_INPUT) {
                 if (allowEndOfInput) return C.RESULT_END_OF_INPUT
                 throw EOFException()
             }
             if (bytesRead > 0) {
-                staging.write(scratch, 0, bytesRead)
+                stagingLen += bytesRead
             }
             return bytesRead
         }
 
         override fun sampleData(data: ParsableByteArray, length: Int, sampleDataPart: Int) {
             if (isSelectedTrack(trackId) && length > 0) {
-                val startPos = data.position
-                staging.write(data.data, startPos, length)
+                ensureStaging(length)
+                System.arraycopy(data.data, data.position, stagingBuf, stagingLen, length)
+                stagingLen += length
             }
             data.skipBytes(length)
         }
@@ -262,19 +276,26 @@ object Media3FfmpegAudioDecoder {
             cryptoData: TrackOutput.CryptoData?
         ) {
             if (!isSelectedTrack(trackId)) {
-                if (staging.size() > 0) staging.reset()
+                stagingLen = 0
                 return
             }
-            val raw = staging.toByteArray()
-            staging.reset()
-            if (raw.isEmpty() || size <= 0) return
-
-            val end = (raw.size - offset).coerceIn(0, raw.size)
+            val total = stagingLen
+            if (total <= 0 || size <= 0) {
+                if (offset <= 0) stagingLen = 0
+                return
+            }
+            val end = (total - offset).coerceIn(0, total)
             val start = (end - size).coerceIn(0, end)
             if (end > start) {
-                val payload = if (start == 0 && end == raw.size) raw else raw.copyOfRange(start, end)
+                val payload = stagingBuf.copyOfRange(start, end)
                 packetQueue.addLast(QueuedPacket(payload, timeUs, flags))
             }
+            // Preserve trailing `offset` bytes belonging to the NEXT packet
+            val tailLen = (total - end).coerceAtLeast(0)
+            if (tailLen > 0) {
+                System.arraycopy(stagingBuf, end, stagingBuf, 0, tailLen)
+            }
+            stagingLen = tailLen
         }
     }
 
@@ -388,11 +409,6 @@ object Media3FfmpegAudioDecoder {
             (b0 == 0x64 && b1 == 0x58 && b2 == 0x20 && b3 == 0x25)
     }
 
-    /**
-     * Attempts to decode [sourceUri] using Media3 + Jellyfin FFmpeg software decoder.
-     * Returns null if FFmpeg is unavailable or does not handle the track codec (e.g., Opus,
-     * Vorbis, raw PCM, or Dolby AC-4), allowing the caller to fall back cleanly to MediaCodec.
-     */
     fun tryDecodeToWav(
         context: Context,
         sourceUri: Uri,
@@ -402,6 +418,7 @@ object Media3FfmpegAudioDecoder {
         targetFormat: TargetFormat,
         xheAacEngine: XheAacEngine,
         inputSizeBytes: Long,
+        preferredAudioStreamOrder: Int = 0,
         onProgressPercent: (Int) -> Unit
     ): DecodedAudioMetadata? {
         if (!FfmpegLibrary.isAvailable()) {
@@ -409,7 +426,8 @@ object Media3FfmpegAudioDecoder {
         }
 
         val (dataSource, releaseDataSource) = openFastDataSource(context, sourceUri)
-        var extractor: Extractor? = null
+        var probeExtractor: Extractor? = null
+        var decodeExtractor: Extractor? = null
         var renderer: FfmpegAudioRenderer? = null
 
         try {
@@ -427,13 +445,14 @@ object Media3FfmpegAudioDecoder {
             }
 
             var extractorInput = DefaultExtractorInput(dataSource, 0L, contentLength)
-            val candidates = DefaultExtractorsFactory().createExtractors(sourceUri, emptyMap())
+            val factory = DefaultExtractorsFactory()
+            val candidates = factory.createExtractors(sourceUri, emptyMap())
 
-            var matchedExtractor: Extractor? = null
-            for (cand in candidates) {
+            var matchedIndex = -1
+            for (idx in candidates.indices) {
                 try {
-                    if (cand.sniff(extractorInput)) {
-                        matchedExtractor = cand
+                    if (candidates[idx].sniff(extractorInput)) {
+                        matchedIndex = idx
                         break
                     }
                 } catch (_: EOFException) {
@@ -442,8 +461,7 @@ object Media3FfmpegAudioDecoder {
                 }
             }
 
-            // Handle bare .dts / .dtshd elementary streams if no container extractor matched
-            if (matchedExtractor == null) {
+            if (matchedIndex < 0) {
                 val probeBuf = ByteArray(16)
                 val peeked = try {
                     extractorInput.peek(probeBuf, 0, probeBuf.size)
@@ -468,38 +486,75 @@ object Media3FfmpegAudioDecoder {
                 return null
             }
 
-            extractor = matchedExtractor
-            val packetQueue = ArrayDeque<QueuedPacket>(64)
-            val tracks = linkedMapOf<Int, BufferingTrackOutput>()
+            // PASS 1: Probe track table, codec format, and duration
+            probeExtractor = candidates[matchedIndex]
             var hasVideoTrack = false
             var selectedTrackId = -1
             var selectedFormat: Format? = null
+            val seenAudioTrackIds = linkedSetOf<Int>()
             var tracksEnded = false
             var durationUs = C.TIME_UNSET
+            val probedFormats = linkedMapOf<Int, Format>()
+            val probeDiscardBuf = ByteArray(65536)
 
-            val output = object : ExtractorOutput {
+            val probeOutput = object : ExtractorOutput {
+                private val trackMap = linkedMapOf<Int, TrackOutput>()
+
                 override fun track(id: Int, type: Int): TrackOutput {
-                    if (type == C.TRACK_TYPE_VIDEO) {
-                        hasVideoTrack = true
-                    }
-                    return tracks.getOrPut(id) {
-                        BufferingTrackOutput(
-                            trackId = id,
-                            trackType = type,
-                            onFormatReady = { tid, fmt ->
-                                val mime = fmt.sampleMimeType
-                                if (selectedTrackId < 0 &&
-                                    mime != null &&
-                                    MimeTypes.isAudio(mime) &&
-                                    FfmpegLibrary.supportsFormat(mime)
-                                ) {
-                                    selectedTrackId = tid
-                                    selectedFormat = fmt
+                    if (type == C.TRACK_TYPE_VIDEO) hasVideoTrack = true
+                    return trackMap.getOrPut(id) {
+                        object : TrackOutput {
+                            override fun format(format: Format) {
+                                probedFormats[id] = format
+                                val mime = format.sampleMimeType
+                                if (mime != null && MimeTypes.isAudio(mime)) {
+                                    seenAudioTrackIds.add(id)
+                                    val order = seenAudioTrackIds.indexOf(id)
+                                    if (FfmpegLibrary.supportsFormat(mime) &&
+                                        (order == preferredAudioStreamOrder ||
+                                            (selectedTrackId < 0 && preferredAudioStreamOrder <= 0))
+                                    ) {
+                                        selectedTrackId = id
+                                        selectedFormat = format
+                                    }
                                 }
-                            },
-                            isSelectedTrack = { tid -> selectedTrackId >= 0 && selectedTrackId == tid },
-                            packetQueue = packetQueue
-                        )
+                            }
+
+                            override fun sampleData(
+                                input: DataReader,
+                                length: Int,
+                                allowEndOfInput: Boolean,
+                                sampleDataPart: Int
+                            ): Int {
+                                if (input is ExtractorInput) {
+                                    val skipped = input.skip(length)
+                                    if (skipped == C.RESULT_END_OF_INPUT) {
+                                        if (allowEndOfInput) return C.RESULT_END_OF_INPUT
+                                        throw EOFException()
+                                    }
+                                    return skipped
+                                }
+                                val n = input.read(probeDiscardBuf, 0, minOf(length, probeDiscardBuf.size))
+                                if (n == C.RESULT_END_OF_INPUT) {
+                                    if (allowEndOfInput) return C.RESULT_END_OF_INPUT
+                                    throw EOFException()
+                                }
+                                return n
+                            }
+
+                            override fun sampleData(data: ParsableByteArray, length: Int, sampleDataPart: Int) {
+                                data.skipBytes(length)
+                            }
+
+                            override fun sampleMetadata(
+                                timeUs: Long,
+                                flags: Int,
+                                size: Int,
+                                offset: Int,
+                                cryptoData: TrackOutput.CryptoData?
+                            ) {
+                            }
+                        }
                     }
                 }
 
@@ -508,30 +563,24 @@ object Media3FfmpegAudioDecoder {
                 }
 
                 override fun seekMap(seekMap: SeekMap) {
-                    if (seekMap.durationUs != C.TIME_UNSET) {
+                    if (seekMap.durationUs != C.TIME_UNSET && seekMap.durationUs > 0L) {
                         durationUs = seekMap.durationUs
                     }
                 }
             }
 
-            matchedExtractor.init(output)
+            probeExtractor.init(probeOutput)
             val positionHolder = PositionHolder()
-            var extractorEof = false
-
-            // Discover container tracks and locate an FFmpeg-supported audio stream
+            var probeEof = false
             var headerReads = 0
-            while ((!tracksEnded || selectedFormat == null) && !extractorEof && headerReads < 2000) {
+            while ((!tracksEnded || selectedFormat == null) && !probeEof && headerReads < 4000) {
                 headerReads++
-                val res = matchedExtractor.read(extractorInput, positionHolder)
-                when (res) {
-                    Extractor.RESULT_END_OF_INPUT -> extractorEof = true
-                    Extractor.RESULT_SEEK -> {
-                        extractorInput = seekDataSource(positionHolder.position)
-                    }
+                when (probeExtractor.read(extractorInput, positionHolder)) {
+                    Extractor.RESULT_END_OF_INPUT -> probeEof = true
+                    Extractor.RESULT_SEEK -> extractorInput = seekDataSource(positionHolder.position)
                 }
                 if (tracksEnded && selectedFormat == null) {
-                    for ((tid, tOut) in tracks) {
-                        val fmt = tOut.format ?: continue
+                    for ((tid, fmt) in probedFormats) {
                         val mime = fmt.sampleMimeType ?: continue
                         if (MimeTypes.isAudio(mime) && FfmpegLibrary.supportsFormat(mime)) {
                             selectedTrackId = tid
@@ -539,29 +588,52 @@ object Media3FfmpegAudioDecoder {
                             break
                         }
                     }
-                    if (selectedFormat == null) {
-                        return null
-                    }
+                    if (selectedFormat == null) return null
                 }
             }
+            probeExtractor.release()
+            probeExtractor = null
 
             val audioFormat = selectedFormat ?: return null
+            val targetTrackId = selectedTrackId
             val originalMime = audioFormat.sampleMimeType ?: "audio/unknown"
             if (!FfmpegLibrary.supportsFormat(originalMime)) {
                 return null
             }
 
-            // Rewind cleanly to position 0 so all audio packets are decoded from the very start
-            packetQueue.clear()
+            // PASS 2: Fresh extractor instance from byte 0 for zero-truncation demuxing
+            val packetQueue = ArrayDeque<QueuedPacket>(128)
+            val decodeTracks = linkedMapOf<Int, BufferingTrackOutput>()
             extractorInput = seekDataSource(0L)
-            matchedExtractor.seek(0L, 0L)
-            extractorEof = false
+            val freshExtractor = factory.createExtractors(sourceUri, emptyMap())[matchedIndex]
+            decodeExtractor = freshExtractor
+            var extractorEof = false
+
+            val decodeOutput = object : ExtractorOutput {
+                override fun track(id: Int, type: Int): TrackOutput = decodeTracks.getOrPut(id) {
+                    BufferingTrackOutput(
+                        trackId = id,
+                        isSelectedTrack = { tid -> tid == targetTrackId },
+                        packetQueue = packetQueue
+                    )
+                }
+
+                override fun endTracks() {}
+
+                override fun seekMap(seekMap: SeekMap) {
+                    if (durationUs <= 0L && seekMap.durationUs != C.TIME_UNSET && seekMap.durationUs > 0L) {
+                        durationUs = seekMap.durationUs
+                    }
+                }
+            }
+
+            freshExtractor.init(decodeOutput)
 
             return runFfmpegDecodePipeline(
                 audioFormat = audioFormat,
                 originalMime = originalMime,
                 hasVideoTrack = hasVideoTrack,
-                durationUs = if (durationUs > 0L) durationUs else 0L,
+                durationUs = if (durationUs > 0L && durationUs != C.TIME_UNSET) durationUs else 0L,
                 knownLength = knownLength,
                 outputWavFile = outputWavFile,
                 sampleRateOption = sampleRateOption,
@@ -572,12 +644,9 @@ object Media3FfmpegAudioDecoder {
                 onRendererCreated = { renderer = it },
                 readNextPacket = {
                     while (packetQueue.isEmpty() && !extractorEof) {
-                        val res = matchedExtractor.read(extractorInput, positionHolder)
-                        when (res) {
+                        when (freshExtractor.read(extractorInput, positionHolder)) {
                             Extractor.RESULT_END_OF_INPUT -> extractorEof = true
-                            Extractor.RESULT_SEEK -> {
-                                extractorInput = seekDataSource(positionHolder.position)
-                            }
+                            Extractor.RESULT_SEEK -> extractorInput = seekDataSource(positionHolder.position)
                         }
                     }
                     if (packetQueue.isNotEmpty()) packetQueue.removeFirst() else null
@@ -585,22 +654,11 @@ object Media3FfmpegAudioDecoder {
                 currentInputBytePosition = { extractorInput.position }
             )
         } finally {
-            try {
-                renderer?.stop()
-            } catch (_: Exception) {
-            }
-            try {
-                renderer?.disable()
-            } catch (_: Exception) {
-            }
-            try {
-                renderer?.release()
-            } catch (_: Exception) {
-            }
-            try {
-                extractor?.release()
-            } catch (_: Exception) {
-            }
+            try { renderer?.stop() } catch (_: Exception) {}
+            try { renderer?.disable() } catch (_: Exception) {}
+            try { renderer?.release() } catch (_: Exception) {}
+            try { probeExtractor?.release() } catch (_: Exception) {}
+            try { decodeExtractor?.release() } catch (_: Exception) {}
             releaseDataSource()
         }
     }
@@ -620,7 +678,7 @@ object Media3FfmpegAudioDecoder {
         var renderer: FfmpegAudioRenderer? = null
         var bytesReadTotal = 0L
         var packetIndex = 0L
-        val chunkBuf = ByteArray(32768)
+        val chunkBuf = ByteArray(65536)
 
         val dtsFormat = Format.Builder()
             .setSampleMimeType(MimeTypes.AUDIO_DTS)
@@ -658,18 +716,9 @@ object Media3FfmpegAudioDecoder {
                 )
             }
         } finally {
-            try {
-                renderer?.stop()
-            } catch (_: Exception) {
-            }
-            try {
-                renderer?.disable()
-            } catch (_: Exception) {
-            }
-            try {
-                renderer?.release()
-            } catch (_: Exception) {
-            }
+            try { renderer?.stop() } catch (_: Exception) {}
+            try { renderer?.disable() } catch (_: Exception) {}
+            try { renderer?.release() } catch (_: Exception) {}
         }
     }
 
@@ -711,7 +760,7 @@ object Media3FfmpegAudioDecoder {
         var resamplerPhase = 0.0
         var previousFrame = FloatArray(targetChannels)
         var hasPreviousFrame = false
-        val fastCopyScratch = ByteArray(65536)
+        val scratch = PcmFastScratch()
 
         fun reportPct(candidate: Int) {
             val clamped = candidate.coerceIn(0, 99)
@@ -723,11 +772,14 @@ object Media3FfmpegAudioDecoder {
 
         onProgressPercent(0)
 
-        BufferedOutputStream(FileOutputStream(outputWavFile), 262144).use { wavOut ->
+        var madeProgress = false
+
+        BufferedOutputStream(FileOutputStream(outputWavFile), 1024 * 1024).use { wavOut ->
             wavOut.write(ByteArray(44))
 
             val sink = PcmCapturingAudioSink(
                 onConfigure = { sr, ch, enc ->
+                    madeProgress = true
                     sourceSampleRate = sr
                     sourceChannels = ch
                     pcmEncoding = mapMedia3PcmEncoding(enc)
@@ -751,17 +803,17 @@ object Media3FfmpegAudioDecoder {
                 onPcmBuffer = { slice, ptsUs ->
                     val byteCount = slice.remaining()
                     if (byteCount > 0) {
-                        if (pcmEncoding == AudioFormat.ENCODING_PCM_16BIT &&
-                            sourceChannels == targetChannels &&
-                            sourceSampleRate == targetSampleRate
-                        ) {
-                            // Zero-allocation direct PCM16 fast-path (10x-20x faster!)
-                            totalDataBytes += OnDeviceAudioDecoder.writePcm16Direct(
-                                slice,
-                                byteCount,
-                                sourceChannels,
-                                fastCopyScratch,
-                                wavOut
+                        madeProgress = true
+                        if (sourceSampleRate == targetSampleRate) {
+                            // Zero-allocation fast path for PCM16, Float32, 24-bit, 32-bit + fast channel remix
+                            totalDataBytes += OnDeviceAudioDecoder.writeDecodedPcmSameRateFast(
+                                buffer = slice,
+                                byteCount = byteCount,
+                                srcChannels = sourceChannels,
+                                dstChannels = targetChannels,
+                                pcmEncoding = pcmEncoding,
+                                scratch = scratch,
+                                out = wavOut
                             )
                         } else {
                             val floatFrames = OnDeviceAudioDecoder.decodePcmToNormalizedFloats(
@@ -775,25 +827,20 @@ object Media3FfmpegAudioDecoder {
                                 sourceChannels,
                                 targetChannels
                             )
-                            val resampled = if (sourceSampleRate == targetSampleRate) {
-                                remixed
-                            } else {
-                                val step = sourceSampleRate.toDouble() / targetSampleRate.toDouble()
-                                val res = OnDeviceAudioDecoder.resampleLinear(
-                                    remixed,
-                                    targetChannels,
-                                    step,
-                                    resamplerPhase,
-                                    if (hasPreviousFrame) previousFrame else null
-                                )
-                                resamplerPhase = res.nextPhase
-                                if (res.lastFrame != null) {
-                                    previousFrame = res.lastFrame
-                                    hasPreviousFrame = true
-                                }
-                                res.samples
+                            val step = sourceSampleRate.toDouble() / targetSampleRate.toDouble()
+                            val res = OnDeviceAudioDecoder.resampleLinear(
+                                remixed,
+                                targetChannels,
+                                step,
+                                resamplerPhase,
+                                if (hasPreviousFrame) previousFrame else null
+                            )
+                            resamplerPhase = res.nextPhase
+                            if (res.lastFrame != null) {
+                                previousFrame = res.lastFrame
+                                hasPreviousFrame = true
                             }
-                            val pcmBytes = OnDeviceAudioDecoder.floatsToPcm16Bytes(resampled)
+                            val pcmBytes = OnDeviceAudioDecoder.floatsToPcm16Bytes(res.samples)
                             wavOut.write(pcmBytes)
                             totalDataBytes += pcmBytes.size.toLong()
                         }
@@ -835,6 +882,7 @@ object Media3FfmpegAudioDecoder {
                     if (!sentFormat || (readFlags and SampleStream.FLAG_REQUIRE_FORMAT) != 0) {
                         formatHolder.format = audioFormat
                         sentFormat = true
+                        madeProgress = true
                         return C.RESULT_FORMAT_READ
                     }
                     if (reachedEos) {
@@ -845,10 +893,12 @@ object Media3FfmpegAudioDecoder {
                     val pkt = readNextPacket()
                     if (pkt == null) {
                         reachedEos = true
+                        madeProgress = true
                         buffer.clear()
                         buffer.setFlags(C.BUFFER_FLAG_END_OF_STREAM)
                         return C.RESULT_BUFFER_READ
                     }
+                    madeProgress = true
                     if ((readFlags and SampleStream.FLAG_OMIT_SAMPLE_DATA) == 0) {
                         buffer.clear()
                         buffer.ensureSpaceForWrite(pkt.data.size)
@@ -872,23 +922,31 @@ object Media3FfmpegAudioDecoder {
                 0L,
                 MediaSource.MediaPeriodId(0)
             )
-            // CRITICAL: Mark stream final so BaseRenderer.readSource() forwards END_OF_STREAM
-            // instead of returning RESULT_NOTHING_READ and hanging at 99%!
             ffmpegRenderer.setCurrentStreamFinal()
             ffmpegRenderer.start()
 
-            var eosDrainSpins = 0
-            var guardLoops = 0
-            while (!ffmpegRenderer.isEnded && guardLoops < 5_000_000) {
-                guardLoops++
+            // Progress-aware render loop: runs at full speed while packets/PCM are flowing,
+            // and yields/sleeps only when SimpleDecoder's background thread is busy so it never
+            // starves the decode mutex or exits prematurely mid-video.
+            var idleSpins = 0
+            while (!ffmpegRenderer.isEnded) {
+                madeProgress = false
                 ffmpegRenderer.render(0L, SystemClock.elapsedRealtime() * 1000L)
-                if (reachedEos && !ffmpegRenderer.isEnded) {
-                    eosDrainSpins++
-                    if (eosDrainSpins > 5000) {
-                        // Safety valve: never hang indefinitely if decoder already flushed all samples
+                if (madeProgress) {
+                    idleSpins = 0
+                } else {
+                    idleSpins++
+                    if (reachedEos && idleSpins > 15_000) {
                         break
                     }
-                    Thread.sleep(1L)
+                    if (!reachedEos && idleSpins > 60_000) {
+                        break
+                    }
+                    if (idleSpins <= 4) {
+                        Thread.yield()
+                    } else {
+                        Thread.sleep(1L)
+                    }
                 }
             }
 
@@ -902,11 +960,14 @@ object Media3FfmpegAudioDecoder {
         OnDeviceAudioDecoder.writeWavHeader(outputWavFile, targetSampleRate, targetChannels, totalDataBytes)
         onProgressPercent(100)
 
-        val computedDurationMs = if (durationUs > 0L) {
+        val bytesPerSec = targetSampleRate.toLong() * targetChannels.toLong() * 2L
+        val actualDecodedMs = if (bytesPerSec > 0L) (totalDataBytes * 1000L) / bytesPerSec else 0L
+        val computedDurationMs = if (actualDecodedMs > 0L) {
+            actualDecodedMs
+        } else if (durationUs > 0L) {
             durationUs / 1000L
         } else {
-            val bytesPerSec = targetSampleRate.toLong() * targetChannels.toLong() * 2L
-            if (bytesPerSec > 0L) (totalDataBytes * 1000L) / bytesPerSec else 0L
+            0L
         }
 
         return DecodedAudioMetadata(

@@ -4,6 +4,7 @@ import android.content.Context
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
+import android.media.MediaMetadataRetriever
 import android.media.MediaMuxer
 import android.net.Uri
 import android.os.Build
@@ -24,7 +25,6 @@ import androidx.media3.extractor.PositionHolder
 import androidx.media3.extractor.SeekMap
 import androidx.media3.extractor.TrackOutput
 import java.io.BufferedOutputStream
-import java.io.ByteArrayOutputStream
 import java.io.EOFException
 import java.io.File
 import java.io.FileOutputStream
@@ -46,9 +46,9 @@ data class ExtractedAudioResult(
  * MP4, MKV, MOV, WebM, MPEG-TS, M2TS, or audio containers with ZERO re-encoding.
  *
  * - Uses native Android MediaExtractor + MediaMuxer for AAC (.m4a) and Opus/Vorbis (.ogg/.webm).
- * - Uses Media3 extractors + BufferedFdDataSource for MKV/TS/MP4 tracks with AC-3 (.ac3),
- *   E-AC-3/Atmos (.eac3), AC-4 (.ac4), DTS/DTS-HD (.dts), TrueHD (.thd), FLAC (.flac),
- *   MP3 (.mp3), or ADTS AAC (.aac).
+ * - Uses a clean two-pass Media3 extractor pipeline (fresh extractor from byte 0 on pass 2)
+ *   with strict trailing-offset preservation so laced MKV / MPEG-TS Dolby AC-3, E-AC-3, AC-4,
+ *   DTS, TrueHD, FLAC, MP3, and ADTS AAC streams are NEVER truncated.
  */
 @OptIn(UnstableApi::class)
 object AudioStreamExtractor {
@@ -59,10 +59,15 @@ object AudioStreamExtractor {
         originalName: String,
         workDir: File,
         jobId: String,
+        inputSizeBytes: Long = 0L,
+        preferredAudioStreamOrder: Int = 0,
         onProgressPercent: (Int) -> Unit
     ): ExtractedAudioResult {
         onProgressPercent(0)
-        val baseName = originalName.substringBeforeLast('.').ifBlank { "extracted_audio" }
+        val baseName = originalName.substringBeforeLast('.')
+            .replace(Regex("[^a-zA-Z0-9._ -]"), "_")
+            .trim()
+            .ifBlank { "extracted_audio" }
 
         // 1. Try ultra-fast native MediaExtractor + MediaMuxer remux for MP4/M4A/OGG/WebM-compatible tracks
         val remuxed = tryNativeMediaMuxerRemux(
@@ -71,6 +76,8 @@ object AudioStreamExtractor {
             baseName = baseName,
             workDir = workDir,
             jobId = jobId,
+            inputSizeBytes = inputSizeBytes,
+            preferredAudioStreamOrder = preferredAudioStreamOrder,
             onProgressPercent = onProgressPercent
         )
         if (remuxed != null) {
@@ -84,8 +91,77 @@ object AudioStreamExtractor {
             baseName = baseName,
             workDir = workDir,
             jobId = jobId,
+            inputSizeBytes = inputSizeBytes,
+            preferredAudioStreamOrder = preferredAudioStreamOrder,
             onProgressPercent = onProgressPercent
         )
+    }
+
+    private fun probeContainerDurationUs(context: Context, uri: Uri): Long {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(context, uri)
+            val ms = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+            if (ms > 0L) ms * 1000L else 0L
+        } catch (_: Exception) {
+            0L
+        } finally {
+            try {
+                retriever.release()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun probeFileDurationUs(file: File): Long {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(file.absolutePath)
+            val ms = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+            if (ms > 0L) ms * 1000L else 0L
+        } catch (_: Exception) {
+            0L
+        } finally {
+            try {
+                retriever.release()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun buildCleanMuxerAudioFormat(src: MediaFormat, mime: String, sampleRate: Int, channels: Int): MediaFormat {
+        val clean = MediaFormat.createAudioFormat(mime, sampleRate, channels)
+        val intKeys = arrayOf(
+            MediaFormat.KEY_AAC_PROFILE,
+            MediaFormat.KEY_CHANNEL_MASK,
+            MediaFormat.KEY_IS_ADTS,
+            MediaFormat.KEY_BIT_RATE,
+            MediaFormat.KEY_MAX_INPUT_SIZE,
+            MediaFormat.KEY_PCM_ENCODING
+        )
+        for (k in intKeys) {
+            if (src.containsKey(k)) {
+                try {
+                    clean.setInteger(k, src.getInteger(k))
+                } catch (_: Exception) {
+                }
+            }
+        }
+        for (csdKey in arrayOf("csd-0", "csd-1", "csd-2")) {
+            if (src.containsKey(csdKey)) {
+                try {
+                    val buf = src.getByteBuffer(csdKey)
+                    if (buf != null) {
+                        val dup = buf.duplicate()
+                        val bytes = ByteArray(dup.remaining())
+                        dup.get(bytes)
+                        clean.setByteBuffer(csdKey, ByteBuffer.wrap(bytes))
+                    }
+                } catch (_: Exception) {
+                }
+            }
+        }
+        return clean
     }
 
     private fun tryNativeMediaMuxerRemux(
@@ -94,6 +170,8 @@ object AudioStreamExtractor {
         baseName: String,
         workDir: File,
         jobId: String,
+        inputSizeBytes: Long,
+        preferredAudioStreamOrder: Int,
         onProgressPercent: (Int) -> Unit
     ): ExtractedAudioResult? {
         val extractor = MediaExtractor()
@@ -101,21 +179,19 @@ object AudioStreamExtractor {
         var outFile: File? = null
         try {
             extractor.setDataSource(context, sourceUri, null)
-            var audioTrackIndex = -1
-            var audioFormat: MediaFormat? = null
-            var audioMime = ""
-
+            val audioCandidates = mutableListOf<Triple<Int, MediaFormat, String>>()
             for (i in 0 until extractor.trackCount) {
                 val fmt = extractor.getTrackFormat(i)
                 val mime = fmt.getString(MediaFormat.KEY_MIME) ?: continue
                 if (mime.startsWith("audio/", ignoreCase = true)) {
-                    audioTrackIndex = i
-                    audioFormat = fmt
-                    audioMime = mime.lowercase()
-                    break
+                    audioCandidates.add(Triple(i, fmt, mime.lowercase()))
                 }
             }
-            if (audioTrackIndex < 0 || audioFormat == null) return null
+            if (audioCandidates.isEmpty()) return null
+            val chosen = audioCandidates.getOrNull(preferredAudioStreamOrder) ?: audioCandidates.first()
+            val audioTrackIndex = chosen.first
+            val audioFormat = chosen.second
+            val audioMime = chosen.third
 
             // Only use MediaMuxer for codecs officially supported by Android MediaMuxer containers
             val candidateConfigs: List<Quad<Int, String, String, String>> = when (audioMime) {
@@ -160,10 +236,13 @@ object AudioStreamExtractor {
 
             extractor.selectTrack(audioTrackIndex)
 
-            val durationUs = if (audioFormat.containsKey(MediaFormat.KEY_DURATION)) {
+            var durationUs = if (audioFormat.containsKey(MediaFormat.KEY_DURATION)) {
                 audioFormat.getLong(MediaFormat.KEY_DURATION)
             } else {
                 0L
+            }
+            if (durationUs <= 0L) {
+                durationUs = probeContainerDurationUs(context, sourceUri)
             }
             val sampleRate = if (audioFormat.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
                 audioFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceAtLeast(8000)
@@ -176,6 +255,8 @@ object AudioStreamExtractor {
                 2
             }
 
+            val muxerFormat = buildCleanMuxerAudioFormat(audioFormat, audioMime, sampleRate, channels)
+
             var chosenConfig: Quad<Int, String, String, String>? = null
             var muxTrackIdx = -1
             var targetFile: File? = null
@@ -184,7 +265,11 @@ object AudioStreamExtractor {
                 var candidateMuxer: MediaMuxer? = null
                 try {
                     candidateMuxer = MediaMuxer(candidateFile.absolutePath, cfg.a)
-                    val trackIdx = candidateMuxer.addTrack(audioFormat)
+                    val trackIdx = try {
+                        candidateMuxer.addTrack(muxerFormat)
+                    } catch (_: Throwable) {
+                        candidateMuxer.addTrack(audioFormat)
+                    }
                     candidateMuxer.start()
                     muxer = candidateMuxer
                     muxTrackIdx = trackIdx
@@ -207,15 +292,17 @@ object AudioStreamExtractor {
             val outputName = "${baseName}_extracted.$ext"
 
             val maxInputSize = if (audioFormat.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) {
-                audioFormat.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE).coerceIn(65536, 2 * 1024 * 1024)
+                audioFormat.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE).coerceIn(131072, 2 * 1024 * 1024)
             } else {
-                256 * 1024
+                512 * 1024
             }
             val buffer = ByteBuffer.allocateDirect(maxInputSize)
             val bufferInfo = MediaCodec.BufferInfo()
+            var firstPtsUs = C.TIME_UNSET
             var lastPtsUs = -1L
             var lastPct = 0
             var packetsWritten = 0L
+            var bytesCopied = 0L
 
             while (true) {
                 buffer.clear()
@@ -223,9 +310,15 @@ object AudioStreamExtractor {
                 if (sampleSize < 0) break
 
                 val rawPts = extractor.sampleTime.coerceAtLeast(0L)
-                val safePts = if (rawPts <= lastPtsUs) lastPtsUs + 1L else rawPts
+                if (firstPtsUs == C.TIME_UNSET) {
+                    firstPtsUs = rawPts
+                }
+                val rebasedPts = (rawPts - firstPtsUs).coerceAtLeast(0L)
+                val safePts = if (rebasedPts <= lastPtsUs) lastPtsUs + 1L else rebasedPts
                 lastPtsUs = safePts
 
+                buffer.position(0)
+                buffer.limit(sampleSize)
                 bufferInfo.offset = 0
                 bufferInfo.size = sampleSize
                 bufferInfo.presentationTimeUs = safePts
@@ -238,10 +331,17 @@ object AudioStreamExtractor {
 
                 activeMuxer.writeSampleData(muxTrackIdx, buffer, bufferInfo)
                 packetsWritten++
+                bytesCopied += sampleSize.toLong()
                 extractor.advance()
 
                 if (durationUs > 0L) {
-                    val pct = ((safePts.toDouble() / durationUs.toDouble()) * 99.0).toInt().coerceIn(0, 99)
+                    val pct = ((safePts.toDouble() / durationUs.toDouble()) * 99.0).toInt().coerceIn(1, 99)
+                    if (pct > lastPct) {
+                        lastPct = pct
+                        onProgressPercent(pct)
+                    }
+                } else if (inputSizeBytes > 0L) {
+                    val pct = ((bytesCopied.toDouble() / inputSizeBytes.toDouble()) * 98.0).toInt().coerceIn(1, 98)
                     if (pct > lastPct) {
                         lastPct = pct
                         onProgressPercent(pct)
@@ -258,8 +358,22 @@ object AudioStreamExtractor {
                 return null
             }
 
+            // Guard against Android MediaExtractor stopping early on MKV/MP4 edit lists or
+            // Android OggWriter/MPEG4Writer producing truncated output files.
+            val probedOutUs = probeFileDurationUs(activeTargetFile)
+            val observedUs = if (probedOutUs > 0L) probedOutUs else lastPtsUs.coerceAtLeast(0L)
+            if (durationUs > 5_000_000L && observedUs > 0L && observedUs < (durationUs * 90L) / 100L) {
+                activeTargetFile.delete()
+                return null
+            }
+
             onProgressPercent(100)
-            val durationMs = if (durationUs > 0L) durationUs / 1000L else (lastPtsUs / 1000L).coerceAtLeast(0L)
+            val durationMs = when {
+                probedOutUs > 0L -> probedOutUs / 1000L
+                lastPtsUs > 0L -> lastPtsUs / 1000L
+                durationUs > 0L -> durationUs / 1000L
+                else -> 0L
+            }
             val avgKbps = if (durationMs > 0L) {
                 (activeTargetFile.length().toDouble() * 8.0) / durationMs.toDouble()
             } else {
@@ -300,13 +414,17 @@ object AudioStreamExtractor {
         baseName: String,
         workDir: File,
         jobId: String,
+        inputSizeBytes: Long,
+        preferredAudioStreamOrder: Int,
         onProgressPercent: (Int) -> Unit
     ): ExtractedAudioResult {
         val (dataSource, releaseDataSource) = Media3FfmpegAudioDecoder.openFastDataSource(context, sourceUri)
-        var extractor: Extractor? = null
+        var probeExtractor: Extractor? = null
+        var copyExtractor: Extractor? = null
 
         try {
             val contentLength = dataSource.open(DataSpec(sourceUri))
+            val effectiveLength = if (contentLength > 0L) contentLength else inputSizeBytes
 
             fun seekDataSource(pos: Long): DefaultExtractorInput {
                 if (dataSource is BufferedFdDataSource) {
@@ -319,13 +437,14 @@ object AudioStreamExtractor {
             }
 
             var extractorInput = DefaultExtractorInput(dataSource, 0L, contentLength)
-            val candidates = DefaultExtractorsFactory().createExtractors(sourceUri, emptyMap())
+            val factory = DefaultExtractorsFactory()
+            val candidates = factory.createExtractors(sourceUri, emptyMap())
 
-            var matchedExtractor: Extractor? = null
-            for (cand in candidates) {
+            var matchedIndex = -1
+            for (idx in candidates.indices) {
                 try {
-                    if (cand.sniff(extractorInput)) {
-                        matchedExtractor = cand
+                    if (candidates[idx].sniff(extractorInput)) {
+                        matchedIndex = idx
                         break
                     }
                 } catch (_: EOFException) {
@@ -334,95 +453,71 @@ object AudioStreamExtractor {
                 }
             }
 
-            if (matchedExtractor == null) {
+            if (matchedIndex < 0) {
                 throw IllegalStateException("Unsupported container format for lossless audio extraction.")
             }
-            extractor = matchedExtractor
 
+            // PASS 1: Probe container tracks, selected audio track ID, format, and duration
+            probeExtractor = candidates[matchedIndex]
             var selectedTrackId = -1
             var selectedFormat: Format? = null
+            val seenAudioTrackIds = linkedSetOf<Int>()
             var tracksEnded = false
             var durationUs = C.TIME_UNSET
-            var packetWriter: ((ByteArray, Long) -> Unit)? = null
+            val probeDiscardBuf = ByteArray(65536)
 
-            val tracks = linkedMapOf<Int, TrackOutput>()
-            val discardBuf = ByteArray(65536)
+            val probeOutput = object : ExtractorOutput {
+                private val tracks = linkedMapOf<Int, TrackOutput>()
 
-            val output = object : ExtractorOutput {
-                override fun track(id: Int, type: Int): TrackOutput {
-                    return tracks.getOrPut(id) {
-                        val staging = ByteArrayOutputStream(16384)
-                        object : TrackOutput {
-                            override fun format(format: Format) {
-                                val mime = format.sampleMimeType
-                                if (selectedTrackId < 0 && mime != null && MimeTypes.isAudio(mime)) {
+                override fun track(id: Int, type: Int): TrackOutput = tracks.getOrPut(id) {
+                    object : TrackOutput {
+                        override fun format(format: Format) {
+                            val mime = format.sampleMimeType
+                            if (mime != null && MimeTypes.isAudio(mime)) {
+                                seenAudioTrackIds.add(id)
+                                val order = seenAudioTrackIds.indexOf(id)
+                                if (order == preferredAudioStreamOrder ||
+                                    (selectedTrackId < 0 && preferredAudioStreamOrder <= 0)
+                                ) {
                                     selectedTrackId = id
                                     selectedFormat = format
                                 }
                             }
+                        }
 
-                            override fun sampleData(
-                                input: DataReader,
-                                length: Int,
-                                allowEndOfInput: Boolean,
-                                sampleDataPart: Int
-                            ): Int {
-                                val writer = packetWriter
-                                if (writer == null || id != selectedTrackId) {
-                                    if (input is ExtractorInput) {
-                                        val skipped = input.skip(length)
-                                        if (skipped == C.RESULT_END_OF_INPUT) {
-                                            if (allowEndOfInput) return C.RESULT_END_OF_INPUT
-                                            throw EOFException()
-                                        }
-                                        return skipped
-                                    }
-                                    val n = input.read(discardBuf, 0, minOf(length, discardBuf.size))
-                                    if (n == C.RESULT_END_OF_INPUT) {
-                                        if (allowEndOfInput) return C.RESULT_END_OF_INPUT
-                                        throw EOFException()
-                                    }
-                                    return n
-                                }
-                                val toRead = minOf(length, discardBuf.size)
-                                val read = input.read(discardBuf, 0, toRead)
-                                if (read == C.RESULT_END_OF_INPUT) {
+                        override fun sampleData(
+                            input: DataReader,
+                            length: Int,
+                            allowEndOfInput: Boolean,
+                            sampleDataPart: Int
+                        ): Int {
+                            if (input is ExtractorInput) {
+                                val skipped = input.skip(length)
+                                if (skipped == C.RESULT_END_OF_INPUT) {
                                     if (allowEndOfInput) return C.RESULT_END_OF_INPUT
                                     throw EOFException()
                                 }
-                                if (read > 0) staging.write(discardBuf, 0, read)
-                                return read
+                                return skipped
                             }
+                            val n = input.read(probeDiscardBuf, 0, minOf(length, probeDiscardBuf.size))
+                            if (n == C.RESULT_END_OF_INPUT) {
+                                if (allowEndOfInput) return C.RESULT_END_OF_INPUT
+                                throw EOFException()
+                            }
+                            return n
+                        }
 
-                            override fun sampleData(data: ParsableByteArray, length: Int, sampleDataPart: Int) {
-                                if (packetWriter != null && id == selectedTrackId && length > 0) {
-                                    staging.write(data.data, data.position, length)
-                                }
-                                data.skipBytes(length)
-                            }
+                        override fun sampleData(data: ParsableByteArray, length: Int, sampleDataPart: Int) {
+                            data.skipBytes(length)
+                        }
 
-                            override fun sampleMetadata(
-                                timeUs: Long,
-                                flags: Int,
-                                size: Int,
-                                offset: Int,
-                                cryptoData: TrackOutput.CryptoData?
-                            ) {
-                                val writer = packetWriter
-                                if (writer == null || id != selectedTrackId) {
-                                    if (staging.size() > 0) staging.reset()
-                                    return
-                                }
-                                val raw = staging.toByteArray()
-                                staging.reset()
-                                if (raw.isEmpty() || size <= 0) return
-                                val end = (raw.size - offset).coerceIn(0, raw.size)
-                                val start = (end - size).coerceIn(0, end)
-                                if (end > start) {
-                                    val payload = if (start == 0 && end == raw.size) raw else raw.copyOfRange(start, end)
-                                    writer(payload, timeUs)
-                                }
-                            }
+                        override fun sampleMetadata(
+                            timeUs: Long,
+                            flags: Int,
+                            size: Int,
+                            offset: Int,
+                            cryptoData: TrackOutput.CryptoData?
+                        ) {
                         }
                     }
                 }
@@ -432,35 +527,45 @@ object AudioStreamExtractor {
                 }
 
                 override fun seekMap(seekMap: SeekMap) {
-                    if (seekMap.durationUs != C.TIME_UNSET) {
+                    if (seekMap.durationUs != C.TIME_UNSET && seekMap.durationUs > 0L) {
                         durationUs = seekMap.durationUs
                     }
                 }
             }
 
-            matchedExtractor.init(output)
+            probeExtractor.init(probeOutput)
             val positionHolder = PositionHolder()
             var headerReads = 0
-            var eof = false
-            while ((!tracksEnded || selectedFormat == null) && !eof && headerReads < 2000) {
+            var probeEof = false
+            while ((!tracksEnded || selectedFormat == null) && !probeEof && headerReads < 4000) {
                 headerReads++
-                when (matchedExtractor.read(extractorInput, positionHolder)) {
-                    Extractor.RESULT_END_OF_INPUT -> eof = true
+                when (probeExtractor.read(extractorInput, positionHolder)) {
+                    Extractor.RESULT_END_OF_INPUT -> probeEof = true
                     Extractor.RESULT_SEEK -> extractorInput = seekDataSource(positionHolder.position)
                 }
             }
+            probeExtractor.release()
+            probeExtractor = null
 
             val audioFormat = selectedFormat
                 ?: throw IllegalStateException("No audio stream found inside the selected container.")
+            val targetTrackId = selectedTrackId
             val mime = audioFormat.sampleMimeType ?: "audio/unknown"
             val (ext, outMime, codecLabel) = mapElementaryStreamSpec(mime)
             val outputName = "${baseName}_extracted.$ext"
             val outFile = File(workDir, "${jobId}_$outputName")
 
-            // Rewind to start of file and dump raw audio packets losslessly
+            if (durationUs == C.TIME_UNSET || durationUs <= 0L) {
+                val fallbackDur = probeContainerDurationUs(context, sourceUri)
+                if (fallbackDur > 0L) durationUs = fallbackDur
+            }
+
+            // PASS 2: Instantiate a BRAND-NEW extractor from byte 0 with targetTrackId locked in!
+            // Avoids stale seek state in MatroskaExtractor / TsExtractor that caused truncated files.
             extractorInput = seekDataSource(0L)
-            matchedExtractor.seek(0L, 0L)
-            eof = false
+            val freshCandidates = factory.createExtractors(sourceUri, emptyMap())
+            val freshExtractor = freshCandidates[matchedIndex]
+            copyExtractor = freshExtractor
 
             val sampleRate = if (audioFormat.sampleRate > 0) audioFormat.sampleRate else 48000
             val channels = if (audioFormat.channelCount > 0) audioFormat.channelCount else 2
@@ -470,10 +575,11 @@ object AudioStreamExtractor {
             val adtsHeader = ByteArray(7)
 
             var bytesWritten = 0L
+            var firstPtsUs = C.TIME_UNSET
             var lastPtsUs = 0L
             var lastPct = 0
 
-            BufferedOutputStream(FileOutputStream(outFile), 262144).use { bos ->
+            BufferedOutputStream(FileOutputStream(outFile), 1024 * 1024).use { bos ->
                 // Write FLAC header if container stored STREAMINFO separately in initializationData
                 if (isFlac && audioFormat.initializationData.isNotEmpty()) {
                     val csd0 = audioFormat.initializationData.first()
@@ -494,34 +600,158 @@ object AudioStreamExtractor {
                     }
                 }
 
-                packetWriter = { payload, ptsUs ->
-                    if (ptsUs > lastPtsUs) lastPtsUs = ptsUs
-                    if (isAac && !startsWithAdtsSync(payload)) {
-                        fillAdtsHeader(adtsHeader, payload.size, sampleRate, channels, aacAsc)
-                        bos.write(adtsHeader)
-                        bytesWritten += 7
-                    }
-                    bos.write(payload)
-                    bytesWritten += payload.size
+                val copyTracks = linkedMapOf<Int, TrackOutput>()
+                val skipScratch = ByteArray(65536)
 
-                    if (durationUs > 0L && ptsUs > 0L) {
-                        val pct = ((ptsUs.toDouble() / durationUs.toDouble()) * 99.0).toInt().coerceIn(0, 99)
-                        if (pct > lastPct) {
-                            lastPct = pct
-                            onProgressPercent(pct)
+                val copyOutput = object : ExtractorOutput {
+                    override fun track(id: Int, type: Int): TrackOutput = copyTracks.getOrPut(id) {
+                        // Reusable growable staging buffer that preserves trailing `offset` bytes!
+                        var stagingBuf = ByteArray(32768)
+                        var stagingLen = 0
+
+                        fun ensureStaging(extra: Int) {
+                            val needed = stagingLen + extra
+                            if (needed > stagingBuf.size) {
+                                var nextCap = stagingBuf.size * 2
+                                while (nextCap < needed) nextCap *= 2
+                                stagingBuf = stagingBuf.copyOf(nextCap)
+                            }
                         }
-                    } else if (contentLength > 0L) {
-                        val pct = ((extractorInput.position.toDouble() / contentLength.toDouble()) * 98.0)
-                            .toInt().coerceIn(0, 98)
-                        if (pct > lastPct) {
-                            lastPct = pct
-                            onProgressPercent(pct)
+
+                        object : TrackOutput {
+                            override fun format(format: Format) {}
+
+                            override fun sampleData(
+                                input: DataReader,
+                                length: Int,
+                                allowEndOfInput: Boolean,
+                                sampleDataPart: Int
+                            ): Int {
+                                if (id != targetTrackId) {
+                                    if (input is ExtractorInput) {
+                                        val skipped = input.skip(length)
+                                        if (skipped == C.RESULT_END_OF_INPUT) {
+                                            if (allowEndOfInput) return C.RESULT_END_OF_INPUT
+                                            throw EOFException()
+                                        }
+                                        return skipped
+                                    }
+                                    val n = input.read(skipScratch, 0, minOf(length, skipScratch.size))
+                                    if (n == C.RESULT_END_OF_INPUT) {
+                                        if (allowEndOfInput) return C.RESULT_END_OF_INPUT
+                                        throw EOFException()
+                                    }
+                                    return n
+                                }
+                                ensureStaging(length)
+                                val read = input.read(stagingBuf, stagingLen, length)
+                                if (read == C.RESULT_END_OF_INPUT) {
+                                    if (allowEndOfInput) return C.RESULT_END_OF_INPUT
+                                    throw EOFException()
+                                }
+                                if (read > 0) stagingLen += read
+                                return read
+                            }
+
+                            override fun sampleData(data: ParsableByteArray, length: Int, sampleDataPart: Int) {
+                                if (id == targetTrackId && length > 0) {
+                                    ensureStaging(length)
+                                    System.arraycopy(data.data, data.position, stagingBuf, stagingLen, length)
+                                    stagingLen += length
+                                }
+                                data.skipBytes(length)
+                            }
+
+                            override fun sampleMetadata(
+                                timeUs: Long,
+                                flags: Int,
+                                size: Int,
+                                offset: Int,
+                                cryptoData: TrackOutput.CryptoData?
+                            ) {
+                                if (id != targetTrackId) {
+                                    stagingLen = 0
+                                    return
+                                }
+                                val total = stagingLen
+                                if (total <= 0 || size <= 0) {
+                                    if (offset <= 0) stagingLen = 0
+                                    return
+                                }
+                                val end = (total - offset).coerceIn(0, total)
+                                val start = (end - size).coerceIn(0, end)
+                                val payloadLen = end - start
+                                if (payloadLen > 0) {
+                                    if (timeUs != C.TIME_UNSET) {
+                                        if (firstPtsUs == C.TIME_UNSET) {
+                                            firstPtsUs = timeUs
+                                        }
+                                        if (timeUs > lastPtsUs) {
+                                            lastPtsUs = timeUs
+                                        }
+                                    }
+                                    // Strip ExoPlayer's synthetic [4-byte mainSize][mainData][supplementalData]
+                                    // framing when MatroskaExtractor attaches BlockAdditions/DiscardPadding.
+                                    var writeStart = start
+                                    var writeLen = payloadLen
+                                    if ((flags and C.BUFFER_FLAG_HAS_SUPPLEMENTAL_DATA) != 0 && payloadLen >= 4) {
+                                        val mainSize = ((stagingBuf[start].toInt() and 0xFF) shl 24) or
+                                            ((stagingBuf[start + 1].toInt() and 0xFF) shl 16) or
+                                            ((stagingBuf[start + 2].toInt() and 0xFF) shl 8) or
+                                            (stagingBuf[start + 3].toInt() and 0xFF)
+                                        if (mainSize in 1..(payloadLen - 4)) {
+                                            writeStart = start + 4
+                                            writeLen = mainSize
+                                        }
+                                    }
+                                    if (isAac && !startsWithAdtsSync(stagingBuf, writeStart, writeLen)) {
+                                        fillAdtsHeader(adtsHeader, writeLen, sampleRate, channels, aacAsc)
+                                        bos.write(adtsHeader)
+                                        bytesWritten += 7
+                                    }
+                                    bos.write(stagingBuf, writeStart, writeLen)
+                                    bytesWritten += writeLen
+                                }
+
+                                // CRITICAL: Preserve trailing `offset` bytes that belong to the NEXT frame
+                                // (prevents truncation on laced Matroska and MPEG-TS Dolby streams).
+                                val tailLen = (total - end).coerceAtLeast(0)
+                                if (tailLen > 0) {
+                                    System.arraycopy(stagingBuf, end, stagingBuf, 0, tailLen)
+                                }
+                                stagingLen = tailLen
+
+                                if (durationUs > 0L && timeUs != C.TIME_UNSET && timeUs > 0L) {
+                                    val pct = ((timeUs.toDouble() / durationUs.toDouble()) * 99.0).toInt().coerceIn(1, 99)
+                                    if (pct > lastPct) {
+                                        lastPct = pct
+                                        onProgressPercent(pct)
+                                    }
+                                } else if (effectiveLength > 0L) {
+                                    val pct = ((extractorInput.position.toDouble() / effectiveLength.toDouble()) * 98.0)
+                                        .toInt().coerceIn(1, 98)
+                                    if (pct > lastPct) {
+                                        lastPct = pct
+                                        onProgressPercent(pct)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    override fun endTracks() {}
+
+                    override fun seekMap(seekMap: SeekMap) {
+                        if (durationUs <= 0L && seekMap.durationUs != C.TIME_UNSET && seekMap.durationUs > 0L) {
+                            durationUs = seekMap.durationUs
                         }
                     }
                 }
 
+                freshExtractor.init(copyOutput)
+                var eof = false
                 while (!eof) {
-                    when (matchedExtractor.read(extractorInput, positionHolder)) {
+                    when (freshExtractor.read(extractorInput, positionHolder)) {
                         Extractor.RESULT_END_OF_INPUT -> eof = true
                         Extractor.RESULT_SEEK -> extractorInput = seekDataSource(positionHolder.position)
                     }
@@ -535,7 +765,16 @@ object AudioStreamExtractor {
             }
 
             onProgressPercent(100)
-            val durationMs = if (durationUs > 0L) durationUs / 1000L else (lastPtsUs / 1000L).coerceAtLeast(0L)
+            val spanUs = if (firstPtsUs != C.TIME_UNSET && lastPtsUs > firstPtsUs) {
+                lastPtsUs - firstPtsUs
+            } else {
+                lastPtsUs
+            }
+            val durationMs = when {
+                spanUs > 0L -> spanUs / 1000L
+                durationUs > 0L && durationUs != C.TIME_UNSET -> durationUs / 1000L
+                else -> 0L
+            }
             val avgKbps = if (durationMs > 0L) {
                 (outFile.length().toDouble() * 8.0) / durationMs.toDouble()
             } else {
@@ -554,7 +793,11 @@ object AudioStreamExtractor {
             )
         } finally {
             try {
-                extractor?.release()
+                probeExtractor?.release()
+            } catch (_: Exception) {
+            }
+            try {
+                copyExtractor?.release()
             } catch (_: Exception) {
             }
             releaseDataSource()
@@ -580,8 +823,10 @@ object AudioStreamExtractor {
         else -> Triple("audio", mime, "$mime (Lossless Copy)")
     }
 
-    private fun startsWithAdtsSync(data: ByteArray): Boolean =
-        data.size >= 7 && (data[0].toInt() and 0xFF) == 0xFF && (data[1].toInt() and 0xF0) == 0xF0
+    private fun startsWithAdtsSync(data: ByteArray, offset: Int, len: Int): Boolean =
+        len >= 7 &&
+            (data[offset].toInt() and 0xFF) == 0xFF &&
+            (data[offset + 1].toInt() and 0xF0) == 0xF0
 
     private fun fillAdtsHeader(
         out: ByteArray,

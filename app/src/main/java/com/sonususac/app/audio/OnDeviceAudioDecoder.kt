@@ -8,6 +8,11 @@ import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.os.Build
+import androidx.annotation.OptIn
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.decoder.ffmpeg.FfmpegLibrary
+import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -30,12 +35,52 @@ data class DecodedAudioMetadata(
 )
 
 /**
- * Unified on-device audio & video-audio decoder:
- * 1. First attempts pure software FFmpeg decoding via Media3FfmpegAudioDecoder for DTS, DTS-HD,
- *    DTS-UHD, Dolby AC-3, E-AC-3 (Atmos JOC), TrueHD, MLP, 5ch/24-bit FLAC, ALAC, AAC, and MP3
+ * Reusable zero-allocation scratch buffer holder for high-speed PCM decoding,
+ * channel downmixing, and PCM16 packing on large audio/video files.
+ */
+internal class PcmFastScratch {
+    var byteScratch = ByteArray(131072)
+    var outByteScratch = ByteArray(131072)
+    var floatScratch = FloatArray(32768)
+    var remixFloatScratch = FloatArray(32768)
+
+    fun ensureByteScratch(size: Int): ByteArray {
+        if (byteScratch.size < size) {
+            byteScratch = ByteArray(max(size, byteScratch.size * 2))
+        }
+        return byteScratch
+    }
+
+    fun ensureOutByteScratch(size: Int): ByteArray {
+        if (outByteScratch.size < size) {
+            outByteScratch = ByteArray(max(size, outByteScratch.size * 2))
+        }
+        return outByteScratch
+    }
+
+    fun ensureFloatScratch(size: Int): FloatArray {
+        if (floatScratch.size < size) {
+            floatScratch = FloatArray(max(size, floatScratch.size * 2))
+        }
+        return floatScratch
+    }
+
+    fun ensureRemixFloatScratch(size: Int): FloatArray {
+        if (remixFloatScratch.size < size) {
+            remixFloatScratch = FloatArray(max(size, remixFloatScratch.size * 2))
+        }
+        return remixFloatScratch
+    }
+}
+
+/**
+ * Unified high-speed on-device audio & video-audio decoder:
+ * 1. Instant 1 MB streaming pass-through for uncompressed 16-bit PCM WAV files when rate & channels match.
+ * 2. Software FFmpeg decoding via Media3FfmpegAudioDecoder (1 MB read-ahead + zero-allocation float/downmix)
+ *    for DTS, DTS-HD, DTS-UHD, Dolby AC-3, E-AC-3 (Atmos JOC), TrueHD, MLP, 5ch/24-bit FLAC, ALAC, AAC, and MP3
  *    inside MKV, MP4, MOV, WebM, MPEG-TS, M2TS, or elementary streams.
- * 2. Falls back cleanly to Android's MediaExtractor + MediaCodec pipeline for Opus, Vorbis,
- *    raw WAV/PCM, and OEM Dolby AC-4 decoders.
+ * 3. Fast MediaExtractor + MediaCodec pipeline with zero-allocation PCM16 copy & fast integer downmix
+ *    for Opus, Vorbis, WAV, AAC, MP3, and OEM Dolby AC-4 decoders.
  */
 object OnDeviceAudioDecoder {
 
@@ -161,6 +206,135 @@ object OnDeviceAudioDecoder {
         }
     }
 
+    /**
+     * Ultra-fast direct streaming copy for large 16-bit PCM WAV files when no resampling or channel remix is needed.
+     * Bypasses MediaCodec / FFmpeg completely (up to 50x faster for multi-hundred-MB WAV masters).
+     */
+    private fun tryFastWavPassThrough(
+        context: Context,
+        sourceUri: Uri,
+        outputWavFile: File,
+        sampleRateOption: SampleRateOption,
+        channelOption: ChannelOption,
+        targetFormat: TargetFormat,
+        xheAacEngine: XheAacEngine,
+        onProgressPercent: (Int) -> Unit
+    ): DecodedAudioMetadata? {
+        return try {
+            val rawStream = context.contentResolver.openInputStream(sourceUri) ?: return null
+            BufferedInputStream(rawStream, 1024 * 1024).use { bis ->
+                val riff = ByteArray(12)
+                if (readFullyStream(bis, riff, 0, 12) < 12) return null
+                if (String(riff, 0, 4, Charsets.US_ASCII) != "RIFF" ||
+                    String(riff, 8, 4, Charsets.US_ASCII) != "WAVE"
+                ) {
+                    return null
+                }
+
+                var audioFormat = 0
+                var channels = 0
+                var sampleRate = 0
+                var bitsPerSample = 0
+                var dataBytes = -1L
+                val chunkHdr = ByteArray(8)
+                while (dataBytes < 0L) {
+                    if (readFullyStream(bis, chunkHdr, 0, 8) < 8) return null
+                    val id = String(chunkHdr, 0, 4, Charsets.US_ASCII)
+                    val sz = ByteBuffer.wrap(chunkHdr, 4, 4)
+                        .order(ByteOrder.LITTLE_ENDIAN).int.toLong() and 0xFFFFFFFFL
+                    when (id) {
+                        "fmt " -> {
+                            if (sz < 16L || sz > 4096L) return null
+                            val fmt = ByteArray(sz.toInt())
+                            if (readFullyStream(bis, fmt, 0, fmt.size) < 16) return null
+                            val bb = ByteBuffer.wrap(fmt).order(ByteOrder.LITTLE_ENDIAN)
+                            audioFormat = bb.short.toInt() and 0xFFFF
+                            channels = bb.short.toInt() and 0xFFFF
+                            sampleRate = bb.int
+                            bb.int // byteRate
+                            bb.short // blockAlign
+                            bitsPerSample = bb.short.toInt() and 0xFFFF
+                            if ((sz and 1L) != 0L) bis.skip(1L)
+                        }
+                        "data" -> dataBytes = sz
+                        else -> {
+                            var skip = sz + (sz and 1L)
+                            while (skip > 0L) {
+                                val s = bis.skip(skip)
+                                if (s <= 0L) {
+                                    if (bis.read() < 0) return null
+                                    skip--
+                                } else {
+                                    skip -= s
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (audioFormat != 1 || bitsPerSample != 16 || channels !in 1..6 || sampleRate < 8000 || dataBytes <= 0L) {
+                    return null
+                }
+
+                val targetSr = EncodingCatalog.snapSampleRate(sampleRate, sampleRateOption, targetFormat, xheAacEngine)
+                val targetCh = EncodingCatalog.resolveChannels(channels, channelOption, targetFormat, xheAacEngine)
+                if (targetSr != sampleRate || targetCh != channels) {
+                    return null
+                }
+
+                onProgressPercent(0)
+                val copyBuf = ByteArray(512 * 1024)
+                var copied = 0L
+                var lastPct = 0
+                BufferedOutputStream(FileOutputStream(outputWavFile), 1024 * 1024).use { bos ->
+                    bos.write(ByteArray(44))
+                    var remaining = dataBytes
+                    while (remaining > 0L) {
+                        val toRead = min(copyBuf.size.toLong(), remaining).toInt()
+                        val n = bis.read(copyBuf, 0, toRead)
+                        if (n <= 0) break
+                        bos.write(copyBuf, 0, n)
+                        copied += n.toLong()
+                        remaining -= n.toLong()
+                        val pct = ((copied.toDouble() / dataBytes.toDouble()) * 99.0).toInt().coerceIn(0, 99)
+                        if (pct > lastPct) {
+                            lastPct = pct
+                            onProgressPercent(pct)
+                        }
+                    }
+                    bos.flush()
+                }
+                if (copied <= 0L) return null
+                writeWavHeader(outputWavFile, sampleRate, channels, copied)
+                onProgressPercent(100)
+                val bytesPerSec = sampleRate.toLong() * channels.toLong() * 2L
+                val durMs = if (bytesPerSec > 0L) (copied * 1000L) / bytesPerSec else 0L
+                DecodedAudioMetadata(
+                    sourceSampleRateHz = sampleRate,
+                    sourceChannels = channels,
+                    targetSampleRateHz = sampleRate,
+                    targetChannels = channels,
+                    durationMs = durMs,
+                    mimeType = "audio/raw",
+                    extractedFromVideo = false
+                )
+            }
+        } catch (_: Throwable) {
+            if (outputWavFile.exists()) outputWavFile.delete()
+            null
+        }
+    }
+
+    private fun readFullyStream(bis: BufferedInputStream, dst: ByteArray, off: Int, len: Int): Int {
+        var total = 0
+        while (total < len) {
+            val r = bis.read(dst, off + total, len - total)
+            if (r <= 0) break
+            total += r
+        }
+        return total
+    }
+
     private fun requiresSoftwareFfmpeg(mime: String, format: MediaFormat): Boolean {
         val m = mime.lowercase()
         if (m == MIME_AC3 || m == MIME_EAC3 || m == MIME_EAC3_JOC || m == MIME_TRUEHD ||
@@ -180,7 +354,6 @@ object OnDeviceAudioDecoder {
             } else {
                 AudioFormat.ENCODING_PCM_16BIT
             }
-            // Route 5ch/surround or >16-bit FLAC through FFmpeg software decoder for guaranteed accuracy
             if (ch > 2 || pcmEnc != AudioFormat.ENCODING_PCM_16BIT) {
                 return true
             }
@@ -197,31 +370,52 @@ object OnDeviceAudioDecoder {
         targetFormat: TargetFormat = TargetFormat.XHE_AAC,
         xheAacEngine: XheAacEngine = XheAacEngine.EXHALE,
         inputSizeBytes: Long = 0L,
+        preferredAudioStreamOrder: Int = 0,
         onProgressPercent: (Int) -> Unit
     ): DecodedAudioMetadata {
-        // Fast probe with native C++ MediaExtractor (~2ms):
-        // - For AAC, MP3, Opus, Vorbis, PCM, stereo 16-bit FLAC, or OEM AC-4 inside MP4/MKV/WebM videos,
-        //   native C++ MediaExtractor skips unselected video tracks in O(1) and decodes at 50x-200x realtime.
-        // - For DTS, DTS-HD, Dolby AC-3/E-AC-3/TrueHD/MLP, ALAC, multichannel/24-bit FLAC, or unsupported
-        //   containers, route directly to pure software FFmpeg decoding.
+        // 0. Instant 1 MB streaming pass-through for matching 16-bit PCM WAV files
+        if (preferredAudioStreamOrder == 0) {
+            val wavFast = tryFastWavPassThrough(
+                context = context,
+                sourceUri = sourceUri,
+                outputWavFile = outputWavFile,
+                sampleRateOption = sampleRateOption,
+                channelOption = channelOption,
+                targetFormat = targetFormat,
+                xheAacEngine = xheAacEngine,
+                onProgressPercent = onProgressPercent
+            )
+            if (wavFast != null) {
+                return wavFast
+            }
+        }
+
         var preferFfmpegFirst = false
         val probeExtractor = MediaExtractor()
         try {
             probeExtractor.setDataSource(context, sourceUri, null)
-            var foundAudio = false
+            var hasVideoTrack = false
+            val foundAudioFormats = mutableListOf<Pair<String, MediaFormat>>()
             for (i in 0 until probeExtractor.trackCount) {
                 val fmt = probeExtractor.getTrackFormat(i)
                 val mime = fmt.getString(MediaFormat.KEY_MIME) ?: continue
-                if (mime.startsWith("audio/", ignoreCase = true)) {
-                    foundAudio = true
-                    if (requiresSoftwareFfmpeg(mime, fmt) || findDecoderNameForMime(mime) == null) {
-                        preferFfmpegFirst = true
-                    }
-                    break
+                if (mime.startsWith("video/", ignoreCase = true)) {
+                    hasVideoTrack = true
+                } else if (mime.startsWith("audio/", ignoreCase = true)) {
+                    foundAudioFormats.add(mime to fmt)
                 }
             }
-            if (!foundAudio) {
+            if (foundAudioFormats.isEmpty()) {
                 preferFfmpegFirst = true
+            } else {
+                val chosen = foundAudioFormats.getOrNull(preferredAudioStreamOrder) ?: foundAudioFormats.first()
+                val ffmpegSupportsChosen = isFfmpegAvailableForMime(chosen.first)
+                if (requiresSoftwareFfmpeg(chosen.first, chosen.second) ||
+                    findDecoderNameForMime(chosen.first) == null ||
+                    (hasVideoTrack && ffmpegSupportsChosen)
+                ) {
+                    preferFfmpegFirst = true
+                }
             }
         } catch (_: Throwable) {
             preferFfmpegFirst = true
@@ -244,6 +438,7 @@ object OnDeviceAudioDecoder {
                     targetFormat = targetFormat,
                     xheAacEngine = xheAacEngine,
                     inputSizeBytes = inputSizeBytes,
+                    preferredAudioStreamOrder = preferredAudioStreamOrder,
                     onProgressPercent = onProgressPercent
                 )
                 if (softwareDecoded != null) {
@@ -257,7 +452,6 @@ object OnDeviceAudioDecoder {
             }
         }
 
-        // Native C++ MediaExtractor + MediaCodec fast path (with FFmpeg fallback if MediaCodec fails)
         return try {
             decodeWithNativeMediaCodec(
                 context = context,
@@ -268,6 +462,7 @@ object OnDeviceAudioDecoder {
                 targetFormat = targetFormat,
                 xheAacEngine = xheAacEngine,
                 inputSizeBytes = inputSizeBytes,
+                preferredAudioStreamOrder = preferredAudioStreamOrder,
                 priorFfmpegError = ffmpegError,
                 onProgressPercent = onProgressPercent
             )
@@ -285,6 +480,7 @@ object OnDeviceAudioDecoder {
                     targetFormat = targetFormat,
                     xheAacEngine = xheAacEngine,
                     inputSizeBytes = inputSizeBytes,
+                    preferredAudioStreamOrder = preferredAudioStreamOrder,
                     onProgressPercent = onProgressPercent
                 )
                 if (softwareDecoded != null) {
@@ -292,6 +488,15 @@ object OnDeviceAudioDecoder {
                 }
             }
             throw nativeEx
+        }
+    }
+
+    @OptIn(UnstableApi::class)
+    private fun isFfmpegAvailableForMime(mime: String): Boolean {
+        return try {
+            FfmpegLibrary.isAvailable() && FfmpegLibrary.supportsFormat(mime)
+        } catch (_: Throwable) {
+            false
         }
     }
 
@@ -304,6 +509,7 @@ object OnDeviceAudioDecoder {
         targetFormat: TargetFormat,
         xheAacEngine: XheAacEngine,
         inputSizeBytes: Long,
+        preferredAudioStreamOrder: Int = 0,
         priorFfmpegError: Throwable?,
         onProgressPercent: (Int) -> Unit
     ): DecodedAudioMetadata {
@@ -333,7 +539,12 @@ object OnDeviceAudioDecoder {
                 )
             }
 
-            val selection = selectDecodableAudioTrack(audioTracks)
+            val prioritizedTracks = if (preferredAudioStreamOrder in audioTracks.indices) {
+                listOf(audioTracks[preferredAudioStreamOrder]) + audioTracks.filterIndexed { idx, _ -> idx != preferredAudioStreamOrder }
+            } else {
+                audioTracks
+            }
+            val selection = selectDecodableAudioTrack(prioritizedTracks)
             val inputFormat = selection.format
             extractor.selectTrack(selection.trackIndex)
 
@@ -389,6 +600,22 @@ object OnDeviceAudioDecoder {
                 )
             }
 
+            if (selection.decoderMime.equals(MediaFormat.MIMETYPE_AUDIO_AAC, ignoreCase = true)) {
+                try {
+                    inputFormat.setInteger(MediaFormat.KEY_AAC_DRC_TARGET_REFERENCE_LEVEL, -1)
+                    inputFormat.setInteger(MediaFormat.KEY_AAC_DRC_ATTENUATION_FACTOR, 0)
+                    inputFormat.setInteger(MediaFormat.KEY_AAC_DRC_BOOST_FACTOR, 0)
+                    inputFormat.setInteger(MediaFormat.KEY_AAC_DRC_HEAVY_COMPRESSION, 0)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        inputFormat.setInteger(MediaFormat.KEY_AAC_DRC_EFFECT_TYPE, -1)
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        inputFormat.setInteger(MediaFormat.KEY_AAC_DRC_ALBUM_MODE, 0)
+                    }
+                } catch (_: Exception) {
+                }
+            }
+
             codec.configure(inputFormat, null, null, 0)
             codec.start()
 
@@ -410,20 +637,21 @@ object OnDeviceAudioDecoder {
             var resamplerPhase = 0.0
             var previousFrame = FloatArray(targetChannels)
             var hasPreviousFrame = false
-            val fastCopyScratch = ByteArray(65536)
+            val scratch = PcmFastScratch()
 
-            BufferedOutputStream(FileOutputStream(outputWavFile), 262144).use { out ->
+            BufferedOutputStream(FileOutputStream(outputWavFile), 1024 * 1024).use { out ->
                 out.write(ByteArray(44))
 
                 while (!outputDone) {
-                    // Feed multiple input buffers per cycle with zero-wait polling after first buffer
+                    // Feed up to 8 input buffers back-to-back with minimal wait
                     var fedCount = 0
-                    while (!inputDone && fedCount < 4) {
-                        val inIdx = codec.dequeueInputBuffer(if (fedCount == 0) 2_000L else 0L)
+                    while (!inputDone && fedCount < 8) {
+                        val inIdx = codec.dequeueInputBuffer(if (fedCount == 0) 500L else 0L)
                         if (inIdx < 0) break
                         fedCount++
                         val inputBuf = codec.getInputBuffer(inIdx)
                         if (inputBuf != null) {
+                            inputBuf.clear()
                             val sampleSize = extractor.readSampleData(inputBuf, 0)
                             if (sampleSize < 0) {
                                 codec.queueInputBuffer(
@@ -450,10 +678,10 @@ object OnDeviceAudioDecoder {
                         }
                     }
 
-                    // Drain all ready output buffers back-to-back without idle sleeps
+                    // Drain all ready output buffers back-to-back
                     var drainedAny = false
                     while (!outputDone) {
-                        val outIdx = codec.dequeueOutputBuffer(bufferInfo, if (drainedAny) 0L else 2_000L)
+                        val outIdx = codec.dequeueOutputBuffer(bufferInfo, if (drainedAny) 0L else 500L)
                         when {
                             outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                                 val fmt = codec.outputFormat
@@ -493,17 +721,15 @@ object OnDeviceAudioDecoder {
                                     outBuf.limit(bufferInfo.offset + bufferInfo.size)
                                     val slice = outBuf.slice().order(ByteOrder.LITTLE_ENDIAN)
 
-                                    if (pcmEncoding == AudioFormat.ENCODING_PCM_16BIT &&
-                                        sourceChannels == targetChannels &&
-                                        sourceSampleRate == targetSampleRate
-                                    ) {
-                                        // Zero-allocation direct PCM16 fast-path (10x-20x faster!)
-                                        totalDataBytes += writePcm16Direct(
-                                            slice,
-                                            bufferInfo.size,
-                                            sourceChannels,
-                                            fastCopyScratch,
-                                            out
+                                    if (sourceSampleRate == targetSampleRate) {
+                                        totalDataBytes += writeDecodedPcmSameRateFast(
+                                            buffer = slice,
+                                            byteCount = bufferInfo.size,
+                                            srcChannels = sourceChannels,
+                                            dstChannels = targetChannels,
+                                            pcmEncoding = pcmEncoding,
+                                            scratch = scratch,
+                                            out = out
                                         )
                                     } else {
                                         val floatFrames = decodePcmToNormalizedFloats(
@@ -513,27 +739,20 @@ object OnDeviceAudioDecoder {
                                             pcmEncoding
                                         )
                                         val remixed = remixChannels(floatFrames, sourceChannels, targetChannels)
-
-                                        val resampled = if (sourceSampleRate == targetSampleRate) {
-                                            remixed
-                                        } else {
-                                            val step = sourceSampleRate.toDouble() / targetSampleRate.toDouble()
-                                            val (resampledBuf, nextPhase, lastFrame) = resampleLinear(
-                                                remixed,
-                                                targetChannels,
-                                                step,
-                                                resamplerPhase,
-                                                if (hasPreviousFrame) previousFrame else null
-                                            )
-                                            resamplerPhase = nextPhase
-                                            if (lastFrame != null) {
-                                                previousFrame = lastFrame
-                                                hasPreviousFrame = true
-                                            }
-                                            resampledBuf
+                                        val step = sourceSampleRate.toDouble() / targetSampleRate.toDouble()
+                                        val (resampledBuf, nextPhase, lastFrame) = resampleLinear(
+                                            remixed,
+                                            targetChannels,
+                                            step,
+                                            resamplerPhase,
+                                            if (hasPreviousFrame) previousFrame else null
+                                        )
+                                        resamplerPhase = nextPhase
+                                        if (lastFrame != null) {
+                                            previousFrame = lastFrame
+                                            hasPreviousFrame = true
                                         }
-
-                                        val pcmBytes = floatsToPcm16Bytes(resampled)
+                                        val pcmBytes = floatsToPcm16Bytes(resampledBuf)
                                         out.write(pcmBytes)
                                         totalDataBytes += pcmBytes.size
                                     }
@@ -566,14 +785,27 @@ object OnDeviceAudioDecoder {
                 throw IllegalStateException("Decoded audio stream contained zero PCM samples.")
             }
 
+            val bytesPerSec = targetSampleRate.toLong() * targetChannels.toLong() * 2L
+            val decodedDurationUs = if (bytesPerSec > 0L) (totalDataBytes * 1_000_000L) / bytesPerSec else 0L
+            if (durationUs > 5_000_000L && decodedDurationUs > 0L && decodedDurationUs < (durationUs * 90L) / 100L) {
+                if (outputWavFile.exists()) {
+                    outputWavFile.delete()
+                }
+                throw IllegalStateException(
+                    "Android MediaExtractor stopped early (${decodedDurationUs / 1000L} ms of ${durationUs / 1000L} ms); falling back to software FFmpeg demuxer."
+                )
+            }
+
             writeWavHeader(outputWavFile, targetSampleRate, targetChannels, totalDataBytes)
             onProgressPercent(100)
 
-            val computedDurationMs = if (durationUs > 0L) {
+            val actualDecodedMs = if (bytesPerSec > 0L) (totalDataBytes * 1000L) / bytesPerSec else 0L
+            val computedDurationMs = if (actualDecodedMs > 0L) {
+                actualDecodedMs
+            } else if (durationUs > 0L) {
                 durationUs / 1000L
             } else {
-                val bytesPerSec = targetSampleRate.toLong() * targetChannels.toLong() * 2L
-                if (bytesPerSec > 0L) (totalDataBytes * 1000L) / bytesPerSec else 0L
+                0L
             }
 
             return DecodedAudioMetadata(
@@ -602,9 +834,208 @@ object OnDeviceAudioDecoder {
     }
 
     /**
-     * Zero-allocation fast-path that streams frame-aligned 16-bit PCM bytes directly from
-     * a MediaCodec/FFmpeg ByteBuffer into the WAV output stream using a reusable scratch buffer.
+     * Zero-allocation high-speed PCM pipeline when sourceSampleRate == targetSampleRate.
+     * Handles:
+     * - Direct 16-bit PCM passthrough (no conversion)
+     * - Fast integer PCM16 downmix (6->2, 6->1, 2->1, 1->2) with zero float/array allocations
+     * - Fused float32 / 24-bit / 32-bit PCM -> (optional channel remix) -> PCM16 bytes using reusable scratch arrays
      */
+    internal fun writeDecodedPcmSameRateFast(
+        buffer: ByteBuffer,
+        byteCount: Int,
+        srcChannels: Int,
+        dstChannels: Int,
+        pcmEncoding: Int,
+        scratch: PcmFastScratch,
+        out: BufferedOutputStream
+    ): Long {
+        if (pcmEncoding == AudioFormat.ENCODING_PCM_16BIT) {
+            if (srcChannels == dstChannels) {
+                return writePcm16Direct(buffer, byteCount, srcChannels, scratch.byteScratch, out)
+            }
+            if ((srcChannels == 6 && (dstChannels == 2 || dstChannels == 1)) ||
+                (srcChannels == 2 && dstChannels == 1) ||
+                (srcChannels == 1 && dstChannels == 2)
+            ) {
+                return writePcm16IntegerRemix(buffer, byteCount, srcChannels, dstChannels, scratch, out)
+            }
+        }
+
+        // Fast zero-allocation float path for ENCODING_PCM_FLOAT (FFmpeg AC-3/E-AC-3/DTS/MP3/AAC) & 24/32-bit PCM
+        val ch = max(1, srcChannels)
+        val sampleCount: Int
+        val floats: FloatArray
+
+        when (pcmEncoding) {
+            AudioFormat.ENCODING_PCM_FLOAT -> {
+                val rawSamples = byteCount / 4
+                sampleCount = rawSamples - (rawSamples % ch)
+                if (sampleCount <= 0) return 0L
+                floats = scratch.ensureFloatScratch(sampleCount)
+                val fb = buffer.asFloatBuffer()
+                fb.get(floats, 0, sampleCount)
+            }
+            ENCODING_PCM_24BIT_PACKED -> {
+                val rawSamples = byteCount / 3
+                sampleCount = rawSamples - (rawSamples % ch)
+                if (sampleCount <= 0) return 0L
+                val rawBytes = scratch.ensureByteScratch(sampleCount * 3)
+                buffer.get(rawBytes, 0, sampleCount * 3)
+                floats = scratch.ensureFloatScratch(sampleCount)
+                var j = 0
+                for (i in 0 until sampleCount) {
+                    val b0 = rawBytes[j].toInt() and 0xFF
+                    val b1 = rawBytes[j + 1].toInt() and 0xFF
+                    val b2 = rawBytes[j + 2].toInt()
+                    j += 3
+                    floats[i] = ((b2 shl 16) or (b1 shl 8) or b0) * (1f / 8388608f)
+                }
+            }
+            ENCODING_PCM_32BIT -> {
+                val rawSamples = byteCount / 4
+                sampleCount = rawSamples - (rawSamples % ch)
+                if (sampleCount <= 0) return 0L
+                floats = scratch.ensureFloatScratch(sampleCount)
+                val ib = buffer.asIntBuffer()
+                for (i in 0 until sampleCount) {
+                    floats[i] = (ib.get() * (1.0 / 2147483648.0)).toFloat()
+                }
+            }
+            AudioFormat.ENCODING_PCM_8BIT -> {
+                sampleCount = byteCount - (byteCount % ch)
+                if (sampleCount <= 0) return 0L
+                val rawBytes = scratch.ensureByteScratch(sampleCount)
+                buffer.get(rawBytes, 0, sampleCount)
+                floats = scratch.ensureFloatScratch(sampleCount)
+                for (i in 0 until sampleCount) {
+                    floats[i] = ((rawBytes[i].toInt() and 0xFF) - 128) * (1f / 128f)
+                }
+            }
+            else -> {
+                val rawSamples = byteCount / 2
+                sampleCount = rawSamples - (rawSamples % ch)
+                if (sampleCount <= 0) return 0L
+                floats = scratch.ensureFloatScratch(sampleCount)
+                val sb = buffer.asShortBuffer()
+                for (i in 0 until sampleCount) {
+                    floats[i] = sb.get() * (1f / 32768f)
+                }
+            }
+        }
+
+        val frameCount = sampleCount / ch
+        val outSampleCount = frameCount * dstChannels
+        val outByteCount = outSampleCount * 2
+        val outBytes = scratch.ensureOutByteScratch(outByteCount)
+
+        if (ch == dstChannels) {
+            var j = 0
+            for (i in 0 until sampleCount) {
+                val v = floats[i]
+                val clamped = when {
+                    v >= 1f -> 32767
+                    v <= -1f -> -32768
+                    else -> (v * 32767f).toInt()
+                }
+                outBytes[j++] = (clamped and 0xFF).toByte()
+                outBytes[j++] = ((clamped shr 8) and 0xFF).toByte()
+            }
+        } else {
+            val remixed = scratch.ensureRemixFloatScratch(outSampleCount)
+            remixChannelsInto(floats, frameCount, ch, dstChannels, remixed)
+            var j = 0
+            for (i in 0 until outSampleCount) {
+                val v = remixed[i]
+                val clamped = when {
+                    v >= 1f -> 32767
+                    v <= -1f -> -32768
+                    else -> (v * 32767f).toInt()
+                }
+                outBytes[j++] = (clamped and 0xFF).toByte()
+                outBytes[j++] = ((clamped shr 8) and 0xFF).toByte()
+            }
+        }
+
+        out.write(outBytes, 0, outByteCount)
+        return outByteCount.toLong()
+    }
+
+    private fun writePcm16IntegerRemix(
+        buffer: ByteBuffer,
+        byteCount: Int,
+        srcChannels: Int,
+        dstChannels: Int,
+        scratch: PcmFastScratch,
+        out: BufferedOutputStream
+    ): Long {
+        val srcFrameBytes = srcChannels * 2
+        val frameCount = byteCount / srcFrameBytes
+        if (frameCount <= 0) return 0L
+        val inBytesCount = frameCount * srcFrameBytes
+        val inBuf = scratch.ensureByteScratch(inBytesCount)
+        buffer.get(inBuf, 0, inBytesCount)
+
+        val outByteCount = frameCount * dstChannels * 2
+        val outBuf = scratch.ensureOutByteScratch(outByteCount)
+        var s = 0
+        var d = 0
+
+        when {
+            srcChannels == 6 && dstChannels == 2 -> {
+                for (f in 0 until frameCount) {
+                    val l = ((inBuf[s + 1].toInt() shl 8) or (inBuf[s].toInt() and 0xFF)).toShort().toInt()
+                    val r = ((inBuf[s + 3].toInt() shl 8) or (inBuf[s + 2].toInt() and 0xFF)).toShort().toInt()
+                    val c = ((inBuf[s + 5].toInt() shl 8) or (inBuf[s + 4].toInt() and 0xFF)).toShort().toInt()
+                    val ls = ((inBuf[s + 9].toInt() shl 8) or (inBuf[s + 8].toInt() and 0xFF)).toShort().toInt()
+                    val rs = ((inBuf[s + 11].toInt() shl 8) or (inBuf[s + 10].toInt() and 0xFF)).toShort().toInt()
+                    s += 12
+                    // Fixed-point 0.65 * (L + 0.707*C + 0.707*Ls) -> (666*L + 471*C + 471*Ls) >> 10
+                    val ol = ((666 * l + 471 * c + 471 * ls) shr 10).coerceIn(-32768, 32767)
+                    val or = ((666 * r + 471 * c + 471 * rs) shr 10).coerceIn(-32768, 32767)
+                    outBuf[d++] = (ol and 0xFF).toByte()
+                    outBuf[d++] = ((ol shr 8) and 0xFF).toByte()
+                    outBuf[d++] = (or and 0xFF).toByte()
+                    outBuf[d++] = ((or shr 8) and 0xFF).toByte()
+                }
+            }
+            srcChannels == 6 && dstChannels == 1 -> {
+                for (f in 0 until frameCount) {
+                    var sum = 0
+                    for (c in 0 until 6) {
+                        sum += ((inBuf[s + 1].toInt() shl 8) or (inBuf[s].toInt() and 0xFF)).toShort().toInt()
+                        s += 2
+                    }
+                    val m = (sum / 6).coerceIn(-32768, 32767)
+                    outBuf[d++] = (m and 0xFF).toByte()
+                    outBuf[d++] = ((m shr 8) and 0xFF).toByte()
+                }
+            }
+            srcChannels == 2 && dstChannels == 1 -> {
+                for (f in 0 until frameCount) {
+                    val l = ((inBuf[s + 1].toInt() shl 8) or (inBuf[s].toInt() and 0xFF)).toShort().toInt()
+                    val r = ((inBuf[s + 3].toInt() shl 8) or (inBuf[s + 2].toInt() and 0xFF)).toShort().toInt()
+                    s += 4
+                    val m = (l + r) shr 1
+                    outBuf[d++] = (m and 0xFF).toByte()
+                    outBuf[d++] = ((m shr 8) and 0xFF).toByte()
+                }
+            }
+            else -> { // 1 -> 2
+                for (f in 0 until frameCount) {
+                    val b0 = inBuf[s++]
+                    val b1 = inBuf[s++]
+                    outBuf[d++] = b0
+                    outBuf[d++] = b1
+                    outBuf[d++] = b0
+                    outBuf[d++] = b1
+                }
+            }
+        }
+
+        out.write(outBuf, 0, outByteCount)
+        return outByteCount.toLong()
+    }
+
     internal fun writePcm16Direct(
         buffer: ByteBuffer,
         byteCount: Int,
@@ -637,9 +1068,7 @@ object OnDeviceAudioDecoder {
                 val rawSamples = byteCount / 4
                 val sampleCount = rawSamples - (rawSamples % ch)
                 val out = FloatArray(sampleCount)
-                for (i in 0 until sampleCount) {
-                    out[i] = buffer.float.coerceIn(-1f, 1f)
-                }
+                buffer.asFloatBuffer().get(out, 0, sampleCount)
                 out
             }
 
@@ -661,8 +1090,9 @@ object OnDeviceAudioDecoder {
                 val rawSamples = byteCount / 4
                 val sampleCount = rawSamples - (rawSamples % ch)
                 val out = FloatArray(sampleCount)
+                val ib = buffer.asIntBuffer()
                 for (i in 0 until sampleCount) {
-                    out[i] = (buffer.int / 2147483648.0).toFloat().coerceIn(-1f, 1f)
+                    out[i] = (ib.get() / 2147483648.0).toFloat().coerceIn(-1f, 1f)
                 }
                 out
             }
@@ -681,8 +1111,9 @@ object OnDeviceAudioDecoder {
                 val rawSamples = byteCount / 2
                 val sampleCount = rawSamples - (rawSamples % ch)
                 val out = FloatArray(sampleCount)
+                val sb = buffer.asShortBuffer()
                 for (i in 0 until sampleCount) {
-                    out[i] = (buffer.short / 32768f).coerceIn(-1f, 1f)
+                    out[i] = (sb.get() / 32768f).coerceIn(-1f, 1f)
                 }
                 out
             }
@@ -697,7 +1128,17 @@ object OnDeviceAudioDecoder {
         if (srcChannels == dstChannels || srcChannels <= 0) return input
         val frameCount = input.size / srcChannels
         val output = FloatArray(frameCount * dstChannels)
+        remixChannelsInto(input, frameCount, srcChannels, dstChannels, output)
+        return output
+    }
 
+    private fun remixChannelsInto(
+        input: FloatArray,
+        frameCount: Int,
+        srcChannels: Int,
+        dstChannels: Int,
+        output: FloatArray
+    ) {
         for (f in 0 until frameCount) {
             val sBase = f * srcChannels
             val dBase = f * dstChannels
@@ -854,7 +1295,6 @@ object OnDeviceAudioDecoder {
                 }
             }
         }
-        return output
     }
 
     internal data class ResampleResult(

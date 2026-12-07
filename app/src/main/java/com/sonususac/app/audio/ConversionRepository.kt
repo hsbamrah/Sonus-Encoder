@@ -15,6 +15,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.util.UUID
 
 @Immutable
@@ -30,7 +31,18 @@ data class ConversionOutput(
     val effectiveTargetKbps: Int,
     val encoderEngineLabel: String,
     val exhaleStats: ExhaleStats,
-    val inspection: Mp4InspectionSummary
+    val inspection: Mp4InspectionSummary,
+    val waveformPeaks: List<Float> = emptyList(),
+    val durationMs: Long = 0L,
+    val isExtractedStream: Boolean = false
+)
+
+data class MediaProbeSummary(
+    val isVideo: Boolean,
+    val audioTracks: List<AudioTrackInfo>,
+    val tags: AudioMetadataTags,
+    val coverArtBytes: ByteArray?,
+    val waveformPeaks: List<Float>
 )
 
 class ConversionRepository(private val context: Context) {
@@ -53,6 +65,20 @@ class ConversionRepository(private val context: Context) {
         return name to size
     }
 
+    suspend fun probeMediaDetails(uri: Uri, displayName: String): MediaProbeSummary = withContext(Dispatchers.IO) {
+        val isVideo = AudioMetadataHelper.hasVideoTrack(context, uri)
+        val tracks = AudioMetadataHelper.probeAudioTracks(context, uri)
+        val (tags, art) = AudioMetadataHelper.readTagsAndArt(context, uri)
+        val waveform = AudioDspProcessor.defaultWaveform(displayName, 40)
+        MediaProbeSummary(
+            isVideo = isVideo,
+            audioTracks = tracks,
+            tags = tags,
+            coverArtBytes = art,
+            waveformPeaks = waveform
+        )
+    }
+
     suspend fun inspectInputMediaInfo(
         uri: Uri,
         displayName: String,
@@ -68,11 +94,102 @@ class ConversionRepository(private val context: Context) {
         MediaInfoInspector.inspectFile(file, displayName)
     }
 
+    /**
+     * Standalone lossless audio stream extraction (kept separate from codec encoding).
+     */
+    suspend fun extractAudioStream(
+        sourceUri: Uri,
+        originalName: String,
+        inputSizeBytes: Long,
+        preferredAudioStreamOrder: Int = 0,
+        onProgress: (ConversionProgressUpdate) -> Unit
+    ): ConversionOutput = withContext(Dispatchers.IO) {
+        val workDir = File(context.cacheDir, "encoded").apply { mkdirs() }
+        val jobId = UUID.randomUUID().toString()
+        val startMs = System.currentTimeMillis()
+
+        onProgress(
+            ConversionProgressUpdate(
+                phase = ConversionPhase.ENCODING,
+                stageLabel = "Extracting audio stream (0%)",
+                decodePercent = 0,
+                encodePercent = 0
+            )
+        )
+        val extracted = AudioStreamExtractor.extractLossless(
+            context = context,
+            sourceUri = sourceUri,
+            originalName = originalName,
+            workDir = workDir,
+            jobId = jobId,
+            inputSizeBytes = inputSizeBytes,
+            preferredAudioStreamOrder = preferredAudioStreamOrder,
+            onProgressPercent = { pct ->
+                val clamped = pct.coerceIn(0, 100)
+                onProgress(
+                    ConversionProgressUpdate(
+                        phase = ConversionPhase.ENCODING,
+                        stageLabel = "Extracting audio stream ($clamped%)",
+                        decodePercent = clamped,
+                        encodePercent = clamped
+                    )
+                )
+            }
+        )
+        onProgress(
+            ConversionProgressUpdate(
+                phase = ConversionPhase.INSPECTING,
+                stageLabel = "Finalizing extracted stream...",
+                decodePercent = 100,
+                encodePercent = 100
+            )
+        )
+        val peaks = AudioDspProcessor.generateWaveformPreview(extracted.outputFile, 40)
+        onProgress(
+            ConversionProgressUpdate(
+                phase = ConversionPhase.COMPLETED,
+                stageLabel = "Extracted",
+                decodePercent = 100,
+                encodePercent = 100
+            )
+        )
+        ConversionOutput(
+            outputFile = extracted.outputFile,
+            outputFilename = extracted.outputFilename,
+            mimeType = extracted.mimeType,
+            inputSizeBytes = inputSizeBytes,
+            outputSizeBytes = extracted.outputFile.length(),
+            elapsedMs = System.currentTimeMillis() - startMs,
+            resolvedSampleRateHz = extracted.sampleRateHz,
+            resolvedChannels = extracted.channels,
+            effectiveTargetKbps = extracted.averageBitrateKbps?.toInt() ?: 0,
+            encoderEngineLabel = extracted.codecLabel,
+            exhaleStats = ExhaleStats(
+                averageBitrateKbps = extracted.averageBitrateKbps,
+                rawLog = "Lossless audio stream extraction (zero re-encoding)."
+            ),
+            inspection = Mp4InspectionSummary(
+                majorBrand = extracted.outputFilename.substringAfterLast('.', "copy").uppercase(),
+                codecString = extracted.codecLabel,
+                audioObjectType = null,
+                isUsacVerified = false,
+                isOpusVerified = false,
+                atoms = emptyList()
+            ),
+            waveformPeaks = peaks,
+            durationMs = extracted.durationMs,
+            isExtractedStream = true
+        )
+    }
+
     suspend fun convertOnDevice(
         sourceUri: Uri,
         originalName: String,
         inputSizeBytes: Long,
         settings: EncodingSettings,
+        processingOptions: ItemProcessingOptions = ItemProcessingOptions(),
+        metadataTags: AudioMetadataTags = AudioMetadataTags(),
+        coverArtBytes: ByteArray? = null,
         onProgress: (ConversionProgressUpdate) -> Unit
     ): ConversionOutput = withContext(Dispatchers.IO) {
         val workDir = File(context.cacheDir, "encoded").apply { mkdirs() }
@@ -87,67 +204,6 @@ class ConversionRepository(private val context: Context) {
 
         val startMs = System.currentTimeMillis()
         try {
-            // Fast lossless audio stream extraction path (zero decoding, zero re-encoding)
-            if (settings.format == TargetFormat.EXTRACT) {
-                onProgress(
-                    ConversionProgressUpdate(
-                        phase = ConversionPhase.ENCODING,
-                        stageLabel = "Extracting audio stream (0%)",
-                        decodePercent = 100,
-                        encodePercent = 0
-                    )
-                )
-                val extracted = AudioStreamExtractor.extractLossless(
-                    context = context,
-                    sourceUri = sourceUri,
-                    originalName = originalName,
-                    workDir = workDir,
-                    jobId = jobId,
-                    onProgressPercent = { pct ->
-                        onProgress(
-                            ConversionProgressUpdate(
-                                phase = ConversionPhase.ENCODING,
-                                stageLabel = "Extracting audio stream ($pct%)",
-                                decodePercent = 100,
-                                encodePercent = pct
-                            )
-                        )
-                    }
-                )
-                onProgress(
-                    ConversionProgressUpdate(
-                        phase = ConversionPhase.COMPLETED,
-                        stageLabel = "Extracted",
-                        decodePercent = 100,
-                        encodePercent = 100
-                    )
-                )
-                return@withContext ConversionOutput(
-                    outputFile = extracted.outputFile,
-                    outputFilename = extracted.outputFilename,
-                    mimeType = extracted.mimeType,
-                    inputSizeBytes = inputSizeBytes,
-                    outputSizeBytes = extracted.outputFile.length(),
-                    elapsedMs = System.currentTimeMillis() - startMs,
-                    resolvedSampleRateHz = extracted.sampleRateHz,
-                    resolvedChannels = extracted.channels,
-                    effectiveTargetKbps = extracted.averageBitrateKbps?.toInt() ?: 0,
-                    encoderEngineLabel = extracted.codecLabel,
-                    exhaleStats = ExhaleStats(
-                        averageBitrateKbps = extracted.averageBitrateKbps,
-                        rawLog = "Lossless audio stream extraction (zero re-encoding)."
-                    ),
-                    inspection = Mp4InspectionSummary(
-                        majorBrand = extracted.outputFilename.substringAfterLast('.', "copy").uppercase(),
-                        codecString = extracted.codecLabel,
-                        audioObjectType = null,
-                        isUsacVerified = false,
-                        isOpusVerified = false,
-                        atoms = emptyList()
-                    )
-                )
-            }
-
             onProgress(
                 ConversionProgressUpdate(
                     phase = ConversionPhase.DECODING,
@@ -166,6 +222,7 @@ class ConversionRepository(private val context: Context) {
                 targetFormat = settings.format,
                 xheAacEngine = settings.xheAacEngine,
                 inputSizeBytes = inputSizeBytes,
+                preferredAudioStreamOrder = processingOptions.selectedAudioStreamOrder,
                 onProgressPercent = { decodePct ->
                     onProgress(
                         ConversionProgressUpdate(
@@ -177,6 +234,20 @@ class ConversionRepository(private val context: Context) {
                     )
                 }
             )
+
+            // Apply optional DSP pass: EBU R128 Loudness Normalization / Silence Trim
+            var dspResult: DspProcessResult? = null
+            if (AudioDspProcessor.needsProcessing(settings)) {
+                onProgress(
+                    ConversionProgressUpdate(
+                        phase = ConversionPhase.PROCESSING_DSP,
+                        stageLabel = "Applying Loudness / Silence DSP...",
+                        decodePercent = 100,
+                        encodePercent = 0
+                    )
+                )
+                dspResult = AudioDspProcessor.processWavInPlace(tempWav, settings)
+            }
 
             val effectiveKbps = EncodingCatalog.resolveTargetBitrateKbps(
                 settings,
@@ -202,12 +273,112 @@ class ConversionRepository(private val context: Context) {
             val stats: ExhaleStats
             val engineLabel: String
 
-            if (useAndroidNativeXhe) {
-                val androidRes = NativeAndroidXheAacEncoder.encodeWavToMp4(
-                    inputWavFile = tempWav,
-                    outputMp4File = outputFile,
-                    bitrateKbps = effectiveKbps,
-                    onProgressPercent = { encodePct ->
+            when {
+                useAndroidNativeXhe -> {
+                    val androidRes = NativeAndroidXheAacEncoder.encodeWavToMp4(
+                        inputWavFile = tempWav,
+                        outputMp4File = outputFile,
+                        bitrateKbps = effectiveKbps,
+                        onProgressPercent = { encodePct ->
+                            val clamped = encodePct.coerceIn(0, 100)
+                            onProgress(
+                                ConversionProgressUpdate(
+                                    phase = ConversionPhase.ENCODING,
+                                    stageLabel = "Encoding $encodingLabel ($clamped%)",
+                                    decodePercent = 100,
+                                    encodePercent = clamped
+                                )
+                            )
+                        }
+                    )
+                    stats = androidRes.stats
+                    engineLabel = "Android MediaCodec (${androidRes.codecName})"
+                }
+
+                settings.format == TargetFormat.HE_AAC_V2 -> {
+                    val aacRes = AdditionalEncoders.encodeHeAacV2(
+                        inputWavFile = tempWav,
+                        outputMp4File = outputFile,
+                        bitrateKbps = effectiveKbps,
+                        onProgressPercent = { encodePct ->
+                            val clamped = encodePct.coerceIn(0, 100)
+                            onProgress(
+                                ConversionProgressUpdate(
+                                    phase = ConversionPhase.ENCODING,
+                                    stageLabel = "Encoding HE-AAC v2 ($clamped%)",
+                                    decodePercent = 100,
+                                    encodePercent = clamped
+                                )
+                            )
+                        }
+                    )
+                    stats = aacRes.stats
+                    engineLabel = aacRes.codecName
+                }
+
+                settings.format == TargetFormat.FLAC -> {
+                    val flacRes = AdditionalEncoders.encodeFlac(
+                        inputWavFile = tempWav,
+                        outputFlacFile = outputFile,
+                        onProgressPercent = { encodePct ->
+                            val clamped = encodePct.coerceIn(0, 100)
+                            onProgress(
+                                ConversionProgressUpdate(
+                                    phase = ConversionPhase.ENCODING,
+                                    stageLabel = "Encoding FLAC Lossless ($clamped%)",
+                                    decodePercent = 100,
+                                    encodePercent = clamped
+                                )
+                            )
+                        }
+                    )
+                    stats = flacRes.stats
+                    engineLabel = flacRes.codecName
+                }
+
+                settings.format == TargetFormat.MP3 -> {
+                    val progressListener = com.sonususac.app.nativebridge.NativeProgressListener { encodePct ->
+                        val clamped = encodePct.coerceIn(0, 100)
+                        onProgress(
+                            ConversionProgressUpdate(
+                                phase = ConversionPhase.ENCODING,
+                                stageLabel = "Encoding MP3 ($clamped%)",
+                                decodePercent = 100,
+                                encodePercent = clamped
+                            )
+                        )
+                    }
+                    val tags = if (settings.preserveMetadata) metadataTags else AudioMetadataTags()
+                    val nativeRes = SonusNativeEncoder.nativeEncodeMp3Wav(
+                        bitrateKbps = effectiveKbps,
+                        inputWavPath = tempWav.absolutePath,
+                        outputMp3Path = outputFile.absolutePath,
+                        title = tags.title,
+                        artist = tags.artist,
+                        album = tags.album,
+                        year = tags.year,
+                        genre = tags.genre,
+                        progressListener = progressListener
+                    )
+                    if (nativeRes.exitCode != 0 || !outputFile.exists() || outputFile.length() == 0L) {
+                        val detail = nativeRes.log.trim().ifBlank { "LAME exited with code ${nativeRes.exitCode}" }
+                        throw IllegalStateException("MP3 encoding failed: $detail")
+                    }
+                    val durSec = (dspResult?.durationMs ?: decoded.durationMs) / 1000.0
+                    val avgKbps = if (durSec > 0.0) {
+                        (outputFile.length() * 8.0) / (durSec * 1000.0)
+                    } else {
+                        effectiveKbps.toDouble()
+                    }
+                    stats = ExhaleStats(
+                        averageBitrateKbps = avgKbps,
+                        rawLog = nativeRes.log
+                    )
+                    engineLabel = "LAME 3.100 MP3"
+                }
+
+                else -> {
+                    val progressListener = com.sonususac.app.nativebridge.NativeProgressListener { encodePct ->
                         val clamped = encodePct.coerceIn(0, 100)
                         onProgress(
                             ConversionProgressUpdate(
@@ -218,52 +389,43 @@ class ConversionRepository(private val context: Context) {
                             )
                         )
                     }
-                )
-                stats = androidRes.stats
-                engineLabel = "Android MediaCodec (${androidRes.codecName})"
-            } else {
-                val progressListener = com.sonususac.app.nativebridge.NativeProgressListener { encodePct ->
-                    val clamped = encodePct.coerceIn(0, 100)
-                    onProgress(
-                        ConversionProgressUpdate(
-                            phase = ConversionPhase.ENCODING,
-                            stageLabel = "Encoding $encodingLabel ($clamped%)",
-                            decodePercent = 100,
-                            encodePercent = clamped
+
+                    val nativeRes = if (settings.format == TargetFormat.OPUS) {
+                        SonusNativeEncoder.nativeEncodeOpusWav(
+                            bitrateKbps = effectiveKbps,
+                            inputWavPath = tempWav.absolutePath,
+                            outputOpusPath = outputFile.absolutePath,
+                            progressListener = progressListener
                         )
-                    )
-                }
+                    } else {
+                        SonusNativeEncoder.nativeEncodeWav(
+                            presetCode = settings.presetCode,
+                            inputWavPath = tempWav.absolutePath,
+                            outputMp4Path = outputFile.absolutePath,
+                            progressListener = progressListener
+                        )
+                    }
 
-                val nativeRes = if (settings.format == TargetFormat.OPUS) {
-                    SonusNativeEncoder.nativeEncodeOpusWav(
-                        bitrateKbps = effectiveKbps,
-                        inputWavPath = tempWav.absolutePath,
-                        outputOpusPath = outputFile.absolutePath,
-                        progressListener = progressListener
-                    )
-                } else {
-                    SonusNativeEncoder.nativeEncodeWav(
-                        presetCode = settings.presetCode,
-                        inputWavPath = tempWav.absolutePath,
-                        outputMp4Path = outputFile.absolutePath,
-                        progressListener = progressListener
-                    )
-                }
+                    if (nativeRes.exitCode != 0 || !outputFile.exists() || outputFile.length() == 0L) {
+                        val detail = nativeRes.log
+                            .replace(Regex("\\u001B\\[[0-9;]*m"), "")
+                            .trim()
+                            .ifBlank { "Native encoder exited with code ${nativeRes.exitCode}" }
+                        throw IllegalStateException("Encoding failed: $detail")
+                    }
 
-                if (nativeRes.exitCode != 0 || !outputFile.exists() || outputFile.length() == 0L) {
-                    val detail = nativeRes.log
-                        .replace(Regex("\\u001B\\[[0-9;]*m"), "")
-                        .trim()
-                        .ifBlank { "Native encoder exited with code ${nativeRes.exitCode}" }
-                    throw IllegalStateException("Encoding failed: $detail")
+                    stats = EncodingCatalog.parseExhaleLog(nativeRes.log)
+                    engineLabel = if (settings.format == TargetFormat.OPUS) {
+                        "libopus 1.6.1"
+                    } else {
+                        "exhale v1.2.2"
+                    }
                 }
+            }
 
-                stats = EncodingCatalog.parseExhaleLog(nativeRes.log)
-                engineLabel = if (settings.format == TargetFormat.OPUS) {
-                    "libopus 1.6.1"
-                } else {
-                    "exhale v1.2.2"
-                }
+            // Preserve / inject metadata tags & cover art when enabled (MP3 tags are already written by LAME)
+            if (settings.preserveMetadata && settings.format != TargetFormat.MP3) {
+                AudioMetadataHelper.applyMetadataIfSupported(outputFile, metadataTags, coverArtBytes)
             }
 
             onProgress(
@@ -275,6 +437,11 @@ class ConversionRepository(private val context: Context) {
                 )
             )
             val inspection = Mp4AtomInspector.inspect(outputFile)
+            val finalStats = stats.copy(
+                integratedLoudnessLufs = dspResult?.measuredLufs ?: stats.integratedLoudnessLufs,
+                samplePeakDbfs = dspResult?.peakDbfs ?: stats.samplePeakDbfs
+            )
+            val peaks = AudioDspProcessor.generateWaveformPreview(outputFile, 40)
 
             onProgress(
                 ConversionProgressUpdate(
@@ -295,8 +462,10 @@ class ConversionRepository(private val context: Context) {
                 resolvedChannels = decoded.targetChannels,
                 effectiveTargetKbps = effectiveKbps,
                 encoderEngineLabel = engineLabel,
-                exhaleStats = stats,
-                inspection = inspection
+                exhaleStats = finalStats,
+                inspection = inspection,
+                waveformPeaks = peaks,
+                durationMs = dspResult?.durationMs ?: decoded.durationMs
             )
         } finally {
             if (tempWav.exists()) {
@@ -305,49 +474,162 @@ class ConversionRepository(private val context: Context) {
         }
     }
 
-    suspend fun saveToMusicFolder(output: ConversionOutput): String = withContext(Dispatchers.IO) {
+    suspend fun saveToMusicFolder(
+        output: ConversionOutput,
+        onProgressPercent: (Int) -> Unit = {}
+    ): String = withContext(Dispatchers.IO) {
+        if (!output.outputFile.exists() || output.outputFile.length() == 0L) {
+            throw IllegalStateException("Output file is missing or empty.")
+        }
+        onProgressPercent(0)
+
+        val safeFilename = output.outputFilename
+            .replace(Regex("[/\\\\:*?\"<>|]"), "_")
+            .trim()
+            .ifBlank { "sonus_output.audio" }
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val values = ContentValues().apply {
-                put(MediaStore.Audio.Media.DISPLAY_NAME, output.outputFilename)
-                put(MediaStore.Audio.Media.MIME_TYPE, output.mimeType)
-                put(MediaStore.Audio.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MUSIC}/SonusEncoder")
-                put(MediaStore.Audio.Media.IS_PENDING, 1)
-            }
             val resolver = context.contentResolver
-            val itemUri = resolver.insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, values)
-                ?: throw IllegalStateException("Could not create MediaStore entry.")
 
-            resolver.openOutputStream(itemUri)?.use { out ->
-                FileInputStream(output.outputFile).use { input ->
-                    input.copyTo(out)
-                }
-            } ?: throw IllegalStateException("Could not open MediaStore output stream.")
+            val audioSaved = tryInsertIntoMediaStore(
+                resolver = resolver,
+                collectionUri = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                displayName = safeFilename,
+                mimeType = output.mimeType,
+                relativePath = "${Environment.DIRECTORY_MUSIC}/SonusEncoder",
+                sourceFile = output.outputFile,
+                onProgressPercent = onProgressPercent
+            )
+            if (audioSaved) {
+                onProgressPercent(100)
+                return@withContext "Music/SonusEncoder/$safeFilename"
+            }
 
-            values.clear()
-            values.put(MediaStore.Audio.Media.IS_PENDING, 0)
-            resolver.update(itemUri, values, null, null)
-            "Music/SonusEncoder/${output.outputFilename}"
+            val downloadsSaved = tryInsertIntoMediaStore(
+                resolver = resolver,
+                collectionUri = MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                displayName = safeFilename,
+                mimeType = output.mimeType,
+                relativePath = "${Environment.DIRECTORY_DOWNLOADS}/SonusEncoder",
+                sourceFile = output.outputFile,
+                onProgressPercent = onProgressPercent
+            ) || tryInsertIntoMediaStore(
+                resolver = resolver,
+                collectionUri = MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                displayName = safeFilename,
+                mimeType = "application/octet-stream",
+                relativePath = "${Environment.DIRECTORY_DOWNLOADS}/SonusEncoder",
+                sourceFile = output.outputFile,
+                onProgressPercent = onProgressPercent
+            )
+            if (downloadsSaved) {
+                onProgressPercent(100)
+                return@withContext "Downloads/SonusEncoder/$safeFilename"
+            }
+
+            throw IllegalStateException("Could not save $safeFilename to Music or Downloads storage.")
         } else {
-            val musicDir = File(
-                context.getExternalFilesDir(Environment.DIRECTORY_MUSIC),
-                "SonusEncoder"
-            ).apply { mkdirs() }
-            val dest = File(musicDir, output.outputFilename)
-            output.outputFile.copyTo(dest, overwrite = true)
+            val targetDir = File(context.getExternalFilesDir(Environment.DIRECTORY_MUSIC), "SonusEncoder").apply { mkdirs() }
+            val dest = File(targetDir, safeFilename)
+            val total = output.outputFile.length().coerceAtLeast(1L)
+            var copied = 0L
+            var lastPct = 0
+            FileInputStream(output.outputFile).use { input ->
+                FileOutputStream(dest).use { out ->
+                    val buf = ByteArray(128 * 1024)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        out.write(buf, 0, n)
+                        copied += n.toLong()
+                        val pct = ((copied * 99L) / total).toInt().coerceIn(1, 99)
+                        if (pct > lastPct) {
+                            lastPct = pct
+                            onProgressPercent(pct)
+                        }
+                    }
+                    out.flush()
+                }
+            }
+            onProgressPercent(100)
             dest.absolutePath
         }
     }
 
-    fun buildShareIntent(output: ConversionOutput): Intent {
+    private fun tryInsertIntoMediaStore(
+        resolver: android.content.ContentResolver,
+        collectionUri: Uri,
+        displayName: String,
+        mimeType: String,
+        relativePath: String,
+        sourceFile: File,
+        onProgressPercent: (Int) -> Unit
+    ): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
+        var itemUri: Uri? = null
+        return try {
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
+                put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+                put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath)
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+            itemUri = resolver.insert(collectionUri, values) ?: return false
+
+            val outStream = resolver.openOutputStream(itemUri, "w") ?: run {
+                resolver.delete(itemUri, null, null)
+                return false
+            }
+            val total = sourceFile.length().coerceAtLeast(1L)
+            var copied = 0L
+            var lastPct = 0
+            outStream.use { out ->
+                FileInputStream(sourceFile).use { input ->
+                    val buf = ByteArray(128 * 1024)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        out.write(buf, 0, n)
+                        copied += n.toLong()
+                        val pct = ((copied * 99L) / total).toInt().coerceIn(1, 99)
+                        if (pct > lastPct) {
+                            lastPct = pct
+                            onProgressPercent(pct)
+                        }
+                    }
+                    out.flush()
+                }
+            }
+
+            val finalizeValues = ContentValues().apply {
+                put(MediaStore.MediaColumns.IS_PENDING, 0)
+            }
+            resolver.update(itemUri, finalizeValues, null, null)
+            true
+        } catch (_: Throwable) {
+            if (itemUri != null) {
+                try {
+                    resolver.delete(itemUri, null, null)
+                } catch (_: Exception) {
+                }
+            }
+            false
+        }
+    }
+
+    fun buildShareIntent(output: ConversionOutput): Intent =
+        buildShareIntentForFile(output.outputFile, output.outputFilename, output.mimeType)
+
+    fun buildShareIntentForFile(file: File, filename: String, mimeType: String): Intent {
         val contentUri = FileProvider.getUriForFile(
             context,
             "${context.packageName}.fileprovider",
-            output.outputFile
+            file
         )
         return Intent(Intent.ACTION_SEND).apply {
-            type = output.mimeType
+            type = mimeType
             putExtra(Intent.EXTRA_STREAM, contentUri)
-            putExtra(Intent.EXTRA_TITLE, output.outputFilename)
+            putExtra(Intent.EXTRA_TITLE, filename)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
     }

@@ -920,10 +920,10 @@ int main (const int argc, char* argv[])
       const unsigned indepPeriod = (userIndepPeriod ? (argv[3][1] == 0 ? argv[3][0] - 48 : 10 * (argv[3][0] - 48) + (argv[3][1] - 48)) : autoPeriod);
 #if ENABLE_STDOUT_LOAS
       const unsigned mod3Percent = (writeStdout ? 0 : unsigned ((expectLength * (3 + (coreSbrFrameLengthIndex & 3))) >> 17));
-      uint32_t byteCount = 0, bw = (numChannels < 7 ? loudStats | (writeStdout ? 0x4A0022CB /*-23 LUFS*/ : 0) : 0);
+      uint32_t byteCount = 0, bw = (loudStats & 0xC0000000u);
 #else
       const unsigned mod3Percent = unsigned ((expectLength * (3 + (coreSbrFrameLengthIndex & 3))) >> 17);
-      uint32_t byteCount = 0, bw = (numChannels < 7 ? loudStats : 0);
+      uint32_t byteCount = 0, bw = (loudStats & 0xC0000000u);
 #endif
       uint32_t br, bwMax = 0, bwTmp = 0; // br will hold bytes read and/or bit-rate
       uint32_t headerRes = 0;
@@ -1340,8 +1340,9 @@ int main (const int argc, char* argv[])
       }
       i = 0; // no errors
 
-      // loudness and sample peak of program
-      bw = loudStats;
+      // loudness and sample peak of program (logged for UI stats, omitted from UsacConfig
+      // EXT_LOUDNESS_INFO so Android xHE-AAC/USAC decoders play at 0 dB unity gain like mpv)
+      bw = (loudStats & 0xC0000000u);
       loudStats = loudnessEst.getStatistics ();
 #if ENABLE_STDOUT_LOAS
       if ((numChannels < 7) && !writeStdout)
@@ -1349,16 +1350,9 @@ int main (const int argc, char* argv[])
       if (numChannels < 7)
 #endif
       {
-        // quantize for loudnessInfo() reset
-        const uint32_t qLoud = uint32_t (enableLufsLevel ? 139/* -23 LUFS */ : 4.0f * __max (0.0f, (loudStats >> 16) / 512.f + trgtLoudOffs) + 0.5f);
-        const uint32_t qPeak = uint32_t (32.0f * (20.0f - 20.0f * log10 (__max (EA_PEAK_MIN, float (loudStats & USHRT_MAX))) - EA_PEAK_NORM) + 0.5f);
-        // NOTE: In case of enableLufsLevel, the input peak is also the approximate
-        // target peak - just as the -23.0 LUFS is the approximate target loudness.
-
-        // recreate ASC + UC + loudness data
-        bw |= (qPeak << 18) | (qLoud << 6) | 11; // measurementSystem & reliability
+        // recreate ASC + UC without EXT_LOUDNESS_INFO so IPFs and esds stay aligned
         memset (outAuData, 0, 108 * sizeof (uint8_t)); // max allowed ASC + UC size
-        i = exhaleEnc.initEncoder (outAuData, &bw); // with finished loudnessInfo()
+        i = exhaleEnc.initEncoder (outAuData, &bw);
 #ifndef NO_PREROLL_DATA
         if (i == 0)
         {

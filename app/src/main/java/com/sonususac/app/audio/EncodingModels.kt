@@ -17,18 +17,33 @@ enum class TargetFormat(val label: String, val shortLabel: String, val standard:
         standard = "ISO/IEC 23003-3 USAC Core",
         description = "Full-bandwidth unified speech and audio coding without SBR for transparent archival."
     ),
+    HE_AAC_V2(
+        label = "HE-AAC v2",
+        shortLabel = "HE-AAC v2",
+        standard = "ISO/IEC 14496-3 HE-AAC v2 (SBR+PS)",
+        description = "High-Efficiency AAC with SBR & Parametric Stereo for ultra-compact streaming (16–96 kbps stereo, up to 256 kbps 5.1)."
+    ),
     OPUS(
         label = "Opus 1.6.1",
         shortLabel = "Opus",
         standard = "RFC 6716 / 7845 libopus 1.6.1",
         description = "Open royalty-free hybrid SILK + CELT codec (libopus 1.6.1 VBR, complexity 10, 6–510 kbps)."
     ),
-    EXTRACT(
-        label = "Extract Audio (No Re-encode)",
-        shortLabel = "Extract",
-        standard = "Lossless Stream Copy · Zero Re-encode",
-        description = "Extracts the original audio stream bit-for-bit out of MP4, MKV, MOV, WebM, or TS video containers with zero quality loss."
-    )
+    MP3(
+        label = "MP3 (LAME 3.100)",
+        shortLabel = "MP3",
+        standard = "ISO/IEC 11172-3 MPEG Layer III",
+        description = "Universal CBR MP3 via LAME 3.100 (32–320 kbps) with ID3v2 tags for older devices, car stereos, and legacy players."
+    ),
+    FLAC(
+        label = "FLAC (Lossless)",
+        shortLabel = "FLAC",
+        standard = "RFC 9639 Lossless Audio",
+        description = "Bit-exact lossless audio compression (.flac) ideal for converting Dolby TrueHD, DTS-HD MA, or WAV masters."
+    );
+
+    val isLossless: Boolean
+        get() = this == FLAC
 }
 
 enum class XheAacEngine(val label: String, val shortLabel: String) {
@@ -61,12 +76,22 @@ enum class ContainerFormat(val extension: String, val mimeType: String) {
     M4A("m4a", "audio/mp4"),
     MP4("mp4", "audio/mp4"),
     OPUS("opus", "audio/ogg"),
-    OGG("ogg", "audio/ogg")
+    OGG("ogg", "audio/ogg"),
+    MP3("mp3", "audio/mpeg"),
+    FLAC("flac", "audio/flac")
+}
+
+enum class LoudnessTarget(val label: String, val shortLabel: String, val targetLufs: Double?) {
+    OFF("Off (Original Dynamics)", "Off", null),
+    STREAMING_14("Streaming (-14 LUFS)", "-14 LUFS", -14.0),
+    MOBILE_16("Mobile / Podcast (-16 LUFS)", "-16 LUFS", -16.0),
+    BROADCAST_23("Broadcast EBU R128 (-23 LUFS)", "-23 LUFS", -23.0)
 }
 
 enum class ConversionPhase {
     IDLE,
     DECODING,
+    PROCESSING_DSP,
     ENCODING,
     INSPECTING,
     COMPLETED,
@@ -78,6 +103,52 @@ data class ConversionProgressUpdate(
     val stageLabel: String,
     val decodePercent: Int,
     val encodePercent: Int
+)
+
+@Immutable
+data class AudioTrackInfo(
+    val streamOrder: Int,
+    val extractorTrackIndex: Int,
+    val mimeType: String,
+    val codecLabel: String,
+    val language: String,
+    val channels: Int,
+    val sampleRateHz: Int,
+    val title: String? = null
+) {
+    val displayLabel: String
+        get() {
+            val ch = when (channels) {
+                1 -> "1.0"
+                2 -> "2.0"
+                5 -> "5.0"
+                6 -> "5.1"
+                8 -> "7.1"
+                else -> "${channels}ch"
+            }
+            val lang = if (language.isBlank() || language == "und") "Track ${streamOrder + 1}" else language.uppercase()
+            val extra = if (!title.isNullOrBlank()) " · $title" else ""
+            return "$lang · $codecLabel ($ch)$extra"
+        }
+}
+
+@Immutable
+data class AudioMetadataTags(
+    val title: String = "",
+    val artist: String = "",
+    val album: String = "",
+    val year: String = "",
+    val genre: String = "",
+    val hasCoverArt: Boolean = false
+) {
+    val hasAnyTag: Boolean
+        get() = title.isNotBlank() || artist.isNotBlank() || album.isNotBlank() ||
+            year.isNotBlank() || genre.isNotBlank() || hasCoverArt
+}
+
+@Immutable
+data class ItemProcessingOptions(
+    val selectedAudioStreamOrder: Int = 0
 )
 
 @Immutable
@@ -97,7 +168,10 @@ data class EncodingSettings(
     val customBitrateKbps: Int? = null,
     val sampleRate: SampleRateOption = SampleRateOption.AUTO,
     val channels: ChannelOption = ChannelOption.AUTO,
-    val container: ContainerFormat = ContainerFormat.M4A
+    val container: ContainerFormat = ContainerFormat.M4A,
+    val loudnessTarget: LoudnessTarget = LoudnessTarget.OFF,
+    val trimSilence: Boolean = false,
+    val preserveMetadata: Boolean = true
 )
 
 @Immutable
@@ -124,10 +198,14 @@ object EncodingCatalog {
     const val OPUS_MIN_KBPS = 6
     const val OPUS_MAX_KBPS = 510
 
-    // Per Android Developers Guide for native xHE-AAC encoder (c2.android.xheaac.encoder, AOT 42):
-    // Supports 12–400 kbps, 44.1 / 48 kHz, and Mono (1.0) / Stereo (2.0) channels.
     const val ANDROID_XHE_MIN_KBPS = 12
     const val ANDROID_XHE_MAX_KBPS = 400
+
+    const val HE_AAC_V2_MIN_KBPS = 16
+    const val HE_AAC_V2_MAX_KBPS = 256
+
+    const val MP3_MIN_KBPS = 32
+    const val MP3_MAX_KBPS = 320
 
     val xheAacPresets = listOf(
         ExhalePreset("a", 36, "36k", "Ultra-low bitrate speech & podcasts (eSBR)", usesEsbr = true),
@@ -163,6 +241,15 @@ object EncodingCatalog {
         ExhalePreset("9", 192, "192k", "Maximum USAC core bitrate")
     )
 
+    val heAacV2Presets = listOf(
+        ExhalePreset("he24", 24, "24k", "Ultra-compact Parametric Stereo + SBR (HE-AAC v2)", usesEsbr = true),
+        ExhalePreset("he32", 32, "32k", "Low-bandwidth radio & podcast streaming (HE-AAC v2)", usesEsbr = true),
+        ExhalePreset("he48", 48, "48k", "Sweet-spot HE-AAC v2 (SBR + Parametric Stereo)", usesEsbr = true),
+        ExhalePreset("he64", 64, "64k", "High-efficiency mobile music streaming (HE-AAC v2)", usesEsbr = true),
+        ExhalePreset("he80", 80, "80k", "Broadcast-grade HE-AAC v1 SBR stereo", usesEsbr = true),
+        ExhalePreset("he96", 96, "96k", "Near-transparent HE-AAC SBR tier", usesEsbr = true)
+    )
+
     val opusPresets = listOf(
         ExhalePreset("o24", 24, "24k", "Voice, podcasts & ultra-low-bitrate streaming (SILK/Hybrid)"),
         ExhalePreset("o32", 32, "32k", "Compact stereo voice & mobile radio"),
@@ -174,21 +261,29 @@ object EncodingCatalog {
         ExhalePreset("o256", 256, "256k", "Studio-reference Opus mastering tier")
     )
 
+    val mp3Presets = listOf(
+        ExhalePreset("mp64", 64, "64k", "Compact voice & audiobooks (LAME MP3 CBR)"),
+        ExhalePreset("mp96", 96, "96k", "Space-saving mobile music for legacy players (MP3)"),
+        ExhalePreset("mp128", 128, "128k", "Classic universal MP3 compatibility (LAME 128k CBR)"),
+        ExhalePreset("mp160", 160, "160k", "Balanced portable & car stereo MP3"),
+        ExhalePreset("mp192", 192, "192k", "High-quality stereo MP3 (LAME 192k CBR)"),
+        ExhalePreset("mp256", 256, "256k", "Near-transparent high-bitrate MP3"),
+        ExhalePreset("mp320", 320, "320k", "Maximum MP3 specification fidelity (320 kbps CBR)")
+    )
+
     fun isAndroidNativeXheAac(settings: EncodingSettings): Boolean =
         settings.format == TargetFormat.XHE_AAC && settings.xheAacEngine == XheAacEngine.ANDROID_MEDIACODEC
 
-    fun presetsFor(settings: EncodingSettings): List<ExhalePreset> = when {
-        isAndroidNativeXheAac(settings) -> androidXheAacPresets
-        settings.format == TargetFormat.XHE_AAC -> xheAacPresets
-        settings.format == TargetFormat.USAC -> usacPresets
-        else -> opusPresets
-    }
+    fun presetsFor(settings: EncodingSettings): List<ExhalePreset> =
+        presetsFor(settings.format, settings.xheAacEngine)
 
     fun presetsFor(format: TargetFormat, xheAacEngine: XheAacEngine = XheAacEngine.EXHALE): List<ExhalePreset> =
         when {
             format == TargetFormat.XHE_AAC && xheAacEngine == XheAacEngine.ANDROID_MEDIACODEC -> androidXheAacPresets
             format == TargetFormat.XHE_AAC -> xheAacPresets
             format == TargetFormat.USAC -> usacPresets
+            format == TargetFormat.HE_AAC_V2 -> heAacV2Presets
+            format == TargetFormat.MP3 -> mp3Presets
             else -> opusPresets
         }
 
@@ -197,18 +292,25 @@ object EncodingCatalog {
             format == TargetFormat.XHE_AAC && xheAacEngine == XheAacEngine.ANDROID_MEDIACODEC -> "ax64"
             format == TargetFormat.XHE_AAC -> "c"
             format == TargetFormat.USAC -> "5"
+            format == TargetFormat.HE_AAC_V2 -> "he48"
+            format == TargetFormat.MP3 -> "mp192"
+            format == TargetFormat.FLAC -> "lossless"
             else -> "o96"
         }
 
-    fun containersFor(format: TargetFormat): List<ContainerFormat> =
-        if (format == TargetFormat.OPUS) {
-            listOf(ContainerFormat.OPUS, ContainerFormat.OGG)
-        } else {
-            listOf(ContainerFormat.M4A, ContainerFormat.MP4)
-        }
+    fun containersFor(format: TargetFormat): List<ContainerFormat> = when (format) {
+        TargetFormat.OPUS -> listOf(ContainerFormat.OPUS, ContainerFormat.OGG)
+        TargetFormat.MP3 -> listOf(ContainerFormat.MP3)
+        TargetFormat.FLAC -> listOf(ContainerFormat.FLAC)
+        else -> listOf(ContainerFormat.M4A, ContainerFormat.MP4)
+    }
 
-    fun defaultContainerFor(format: TargetFormat): ContainerFormat =
-        if (format == TargetFormat.OPUS) ContainerFormat.OPUS else ContainerFormat.M4A
+    fun defaultContainerFor(format: TargetFormat): ContainerFormat = when (format) {
+        TargetFormat.OPUS -> ContainerFormat.OPUS
+        TargetFormat.MP3 -> ContainerFormat.MP3
+        TargetFormat.FLAC -> ContainerFormat.FLAC
+        else -> ContainerFormat.M4A
+    }
 
     fun sampleRatesFor(settings: EncodingSettings): List<SampleRateOption> = when {
         settings.format == TargetFormat.OPUS ->
@@ -222,8 +324,7 @@ object EncodingCatalog {
     }
 
     fun channelsFor(settings: EncodingSettings): List<ChannelOption> =
-        if (isAndroidNativeXheAac(settings)) {
-            // Android MediaCodec xHE-AAC encoder supports Mono (1ch) and Stereo (2ch) only
+        if (isAndroidNativeXheAac(settings) || settings.format == TargetFormat.MP3) {
             listOf(ChannelOption.AUTO, ChannelOption.MONO, ChannelOption.STEREO)
         } else {
             ChannelOption.entries
@@ -241,15 +342,45 @@ object EncodingCatalog {
     fun presetForCode(settings: EncodingSettings): ExhalePreset =
         presetForCode(settings.format, settings.presetCode, settings.xheAacEngine)
 
+    fun bitrateRangeFor(
+        format: TargetFormat,
+        channels: Int,
+        xheAacEngine: XheAacEngine = XheAacEngine.EXHALE
+    ): IntRange = when {
+        format == TargetFormat.FLAC -> 0..0
+        format == TargetFormat.XHE_AAC && xheAacEngine == XheAacEngine.ANDROID_MEDIACODEC ->
+            if (channels <= 1) 12..200 else 16..ANDROID_XHE_MAX_KBPS
+        format == TargetFormat.HE_AAC_V2 -> when {
+            channels <= 1 -> 16..64
+            channels >= 6 -> 96..256
+            else -> 24..96
+        }
+        format == TargetFormat.MP3 ->
+            if (channels <= 1) 32..160 else 64..MP3_MAX_KBPS
+        format == TargetFormat.OPUS -> when {
+            channels <= 1 -> OPUS_MIN_KBPS..256
+            channels >= 6 -> 48..OPUS_MAX_KBPS
+            else -> 12..OPUS_MAX_KBPS
+        }
+        else -> 16..512
+    }
+
     fun effectiveBitrateKbps(
         stereoKbps: Int,
         channels: Int,
         format: TargetFormat = TargetFormat.XHE_AAC,
         xheAacEngine: XheAacEngine = XheAacEngine.EXHALE
     ): Int {
+        if (format.isLossless) return 0
         if (format == TargetFormat.XHE_AAC && xheAacEngine == XheAacEngine.ANDROID_MEDIACODEC) {
             val factor = if (channels <= 1) 0.5 else 1.0
-            return (stereoKbps * factor).roundToInt().coerceIn(ANDROID_XHE_MIN_KBPS, ANDROID_XHE_MAX_KBPS)
+            val range = bitrateRangeFor(format, channels, xheAacEngine)
+            return (stereoKbps * factor).roundToInt().coerceIn(range.first, range.last)
+        }
+        if (format == TargetFormat.MP3) {
+            val factor = if (channels <= 1) 0.5 else 1.0
+            val range = bitrateRangeFor(format, channels, xheAacEngine)
+            return (stereoKbps * factor).roundToInt().coerceIn(range.first, range.last)
         }
         val factor = when (channels) {
             1 -> 0.5
@@ -257,22 +388,27 @@ object EncodingCatalog {
             else -> 1.0
         }
         val scaled = (stereoKbps * factor).roundToInt()
-        return if (format == TargetFormat.OPUS) {
-            scaled.coerceIn(OPUS_MIN_KBPS, OPUS_MAX_KBPS)
-        } else {
-            scaled
+        return when (format) {
+            TargetFormat.OPUS, TargetFormat.HE_AAC_V2 -> {
+                val range = bitrateRangeFor(format, channels, xheAacEngine)
+                scaled.coerceIn(range.first, range.last)
+            }
+            else -> scaled
         }
     }
 
     fun supportsCustomBitrate(settings: EncodingSettings): Boolean =
-        settings.format == TargetFormat.OPUS || isAndroidNativeXheAac(settings)
+        settings.format == TargetFormat.OPUS ||
+            settings.format == TargetFormat.HE_AAC_V2 ||
+            settings.format == TargetFormat.MP3 ||
+            isAndroidNativeXheAac(settings)
 
     fun resolveTargetBitrateKbps(settings: EncodingSettings, channels: Int): Int {
-        if (settings.format == TargetFormat.OPUS && settings.customBitrateKbps != null) {
-            return settings.customBitrateKbps.coerceIn(OPUS_MIN_KBPS, OPUS_MAX_KBPS)
-        }
-        if (isAndroidNativeXheAac(settings) && settings.customBitrateKbps != null) {
-            return settings.customBitrateKbps.coerceIn(ANDROID_XHE_MIN_KBPS, ANDROID_XHE_MAX_KBPS)
+        if (settings.format.isLossless) return 0
+        val custom = settings.customBitrateKbps
+        if (custom != null && supportsCustomBitrate(settings)) {
+            val range = bitrateRangeFor(settings.format, channels, settings.xheAacEngine)
+            return custom.coerceIn(range.first, range.last)
         }
         val preset = presetForCode(settings)
         return effectiveBitrateKbps(preset.stereoKbps, channels, settings.format, settings.xheAacEngine)
@@ -291,8 +427,12 @@ object EncodingCatalog {
     }
 
     fun explainBitrate(settings: EncodingSettings, channels: Int): String {
+        if (settings.format == TargetFormat.FLAC) {
+            return "Bit-exact lossless FLAC · Zero perceptual loss, preserves full 16-bit PCM fidelity"
+        }
         if (settings.format == TargetFormat.OPUS && settings.customBitrateKbps != null) {
-            val kbps = settings.customBitrateKbps.coerceIn(OPUS_MIN_KBPS, OPUS_MAX_KBPS)
+            val range = bitrateRangeFor(TargetFormat.OPUS, channels)
+            val kbps = settings.customBitrateKbps.coerceIn(range.first, range.last)
             val perStereo = when (channels) {
                 1 -> kbps * 2
                 6 -> (kbps / 2.5).roundToInt()
@@ -309,8 +449,19 @@ object EncodingCatalog {
                 else -> "Custom $kbps kbps VBR · Studio-reference mastering & surround headroom"
             }
         }
+        if (settings.format == TargetFormat.HE_AAC_V2) {
+            val kbps = resolveTargetBitrateKbps(settings, channels)
+            val profile = if (channels == 2 && kbps <= 64) "HE-AAC v2 (SBR + Parametric Stereo)" else "HE-AAC v1 (SBR)"
+            return "$profile $kbps kbps · High-efficiency MPEG-4 audio for wide device playback"
+        }
+        if (settings.format == TargetFormat.MP3) {
+            val kbps = resolveTargetBitrateKbps(settings, channels)
+            val chNote = if (channels <= 1) "Mono" else "Joint Stereo"
+            return "LAME 3.100 MP3 $kbps kbps CBR ($chNote) · Plays on old phones, car stereos & legacy players"
+        }
         if (isAndroidNativeXheAac(settings) && settings.customBitrateKbps != null) {
-            val kbps = settings.customBitrateKbps.coerceIn(ANDROID_XHE_MIN_KBPS, ANDROID_XHE_MAX_KBPS)
+            val range = bitrateRangeFor(TargetFormat.XHE_AAC, channels, XheAacEngine.ANDROID_MEDIACODEC)
+            val kbps = settings.customBitrateKbps.coerceIn(range.first, range.last)
             val perStereo = if (channels <= 1) kbps * 2 else kbps
             return when {
                 perStereo < 24 -> "Android MediaCodec $kbps kbps · Ultra-low-bitrate voice & messaging (xHE-AAC)"
@@ -321,8 +472,7 @@ object EncodingCatalog {
                 else -> "Android MediaCodec $kbps kbps · High-headroom mastering tier (up to 400 kbps)"
             }
         }
-        val preset = presetForCode(settings)
-        return preset.profileNote
+        return presetForCode(settings).profileNote
     }
 
     fun snapSampleRate(
@@ -348,6 +498,9 @@ object EncodingCatalog {
             }
         }
         option.hz?.let { return it }
+        if (format == TargetFormat.FLAC) {
+            return sourceHz.coerceIn(8000, 192000)
+        }
         val valid = listOf(24000, 32000, 44100, 48000)
         return valid.minByOrNull { abs(it - sourceHz) } ?: 48000
     }
@@ -358,7 +511,9 @@ object EncodingCatalog {
         format: TargetFormat = TargetFormat.XHE_AAC,
         xheAacEngine: XheAacEngine = XheAacEngine.EXHALE
     ): Int {
-        if (format == TargetFormat.XHE_AAC && xheAacEngine == XheAacEngine.ANDROID_MEDIACODEC) {
+        if ((format == TargetFormat.XHE_AAC && xheAacEngine == XheAacEngine.ANDROID_MEDIACODEC) ||
+            format == TargetFormat.MP3
+        ) {
             return when (option) {
                 ChannelOption.MONO -> 1
                 ChannelOption.STEREO -> 2
@@ -369,7 +524,6 @@ object EncodingCatalog {
         option.count?.let { return it }
         return when {
             sourceChannels <= 1 -> 1
-            // Preserve 5ch (5.0 FLAC / 5.0 Dolby), 5.1, 6.1, and 7.1 surround as 5.1 (6ch)
             sourceChannels >= 5 -> 6
             else -> 2
         }
@@ -399,8 +553,10 @@ object EncodingCatalog {
         val tag = when (format) {
             TargetFormat.XHE_AAC -> "xheaac"
             TargetFormat.USAC -> "usac"
+            TargetFormat.HE_AAC_V2 -> "heaacv2"
             TargetFormat.OPUS -> "opus"
-            TargetFormat.EXTRACT -> "extracted"
+            TargetFormat.MP3 -> "mp3"
+            TargetFormat.FLAC -> "flac"
         }
         return "${base}_${tag}.${container.extension}"
     }

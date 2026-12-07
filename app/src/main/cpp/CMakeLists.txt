@@ -104,8 +104,9 @@ function(sonus_ensure_dependency DEP_NAME DEST_DIR READY_REL_PATH PRIMARY_URL FA
     message(STATUS "[Sonus] Ready: ${DEP_NAME} -> ${DEST_DIR}")
 endfunction()
 
-# Fetch libopus 1.6.1, ZenLib 0.4.41, and MediaInfoLib 26.10 into third_party/
+# Fetch libopus 1.6.1, LAME 3.100, ZenLib 0.4.41, and MediaInfoLib 26.10 into third_party/
 set(OPUS_SOURCE_DIR "${SONUS_THIRD_PARTY_DIR}/opus")
+set(LAME_SOURCE_DIR "${SONUS_THIRD_PARTY_DIR}/lame")
 set(ZENLIB_SOURCE_DIR "${SONUS_THIRD_PARTY_DIR}/ZenLib")
 set(MEDIAINFO_SOURCE_DIR "${SONUS_THIRD_PARTY_DIR}/MediaInfoLib")
 
@@ -119,6 +120,14 @@ sonus_ensure_dependency(
 if(NOT EXISTS "${OPUS_SOURCE_DIR}/package_version")
     file(WRITE "${OPUS_SOURCE_DIR}/package_version" "PACKAGE_VERSION=\"1.6.1\"\n")
 endif()
+
+sonus_ensure_dependency(
+    "lame-3.100"
+    "${LAME_SOURCE_DIR}"
+    "libmp3lame/lame.c"
+    "https://deb.debian.org/debian/pool/main/l/lame/lame_3.100.orig.tar.gz"
+    "https://downloads.sourceforge.net/project/lame/lame/3.100/lame-3.100.tar.gz"
+)
 
 sonus_ensure_dependency(
     "ZenLib-0.4.41"
@@ -244,7 +253,45 @@ add_subdirectory(
 target_compile_options(zen PRIVATE -fPIC -O2)
 target_compile_options(mediainfo PRIVATE -fPIC -O2)
 
-# 3. Build exhale 1.2.2 + Opus 1.6.1 + MediaInfoLib 26.10 unified JNI shared library
+# 2b. Build LAME 3.100 static MP3 encoder library (encoder-only, no mpglib/frontend)
+set(LAME_LIB_SOURCES
+    "${LAME_SOURCE_DIR}/libmp3lame/VbrTag.c"
+    "${LAME_SOURCE_DIR}/libmp3lame/bitstream.c"
+    "${LAME_SOURCE_DIR}/libmp3lame/encoder.c"
+    "${LAME_SOURCE_DIR}/libmp3lame/fft.c"
+    "${LAME_SOURCE_DIR}/libmp3lame/gain_analysis.c"
+    "${LAME_SOURCE_DIR}/libmp3lame/id3tag.c"
+    "${LAME_SOURCE_DIR}/libmp3lame/lame.c"
+    "${LAME_SOURCE_DIR}/libmp3lame/newmdct.c"
+    "${LAME_SOURCE_DIR}/libmp3lame/presets.c"
+    "${LAME_SOURCE_DIR}/libmp3lame/psymodel.c"
+    "${LAME_SOURCE_DIR}/libmp3lame/quantize.c"
+    "${LAME_SOURCE_DIR}/libmp3lame/quantize_pvt.c"
+    "${LAME_SOURCE_DIR}/libmp3lame/reservoir.c"
+    "${LAME_SOURCE_DIR}/libmp3lame/set_get.c"
+    "${LAME_SOURCE_DIR}/libmp3lame/tables.c"
+    "${LAME_SOURCE_DIR}/libmp3lame/takehiro.c"
+    "${LAME_SOURCE_DIR}/libmp3lame/util.c"
+    "${LAME_SOURCE_DIR}/libmp3lame/vbrquantize.c"
+    "${LAME_SOURCE_DIR}/libmp3lame/version.c"
+)
+
+add_library(mp3lame STATIC ${LAME_LIB_SOURCES})
+target_include_directories(mp3lame
+    PUBLIC "${LAME_SOURCE_DIR}/include"
+    PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/lame_config" "${LAME_SOURCE_DIR}/libmp3lame"
+)
+target_compile_definitions(mp3lame PRIVATE HAVE_CONFIG_H LAME_LIBRARY_BUILD NOANALYSIS)
+target_compile_options(mp3lame PRIVATE
+    -fPIC
+    -O2
+    -Wno-deprecated-declarations
+    -Wno-error=implicit-function-declaration
+    -Wno-error=incompatible-function-pointer-types
+    -Wno-error=int-conversion
+)
+
+# 3. Build exhale 1.2.2 + Opus 1.6.1 + LAME 3.100 + MediaInfoLib 26.10 unified JNI shared library
 set(EXHALE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/exhale")
 
 set(EXHALE_LIB_SOURCES
@@ -281,6 +328,7 @@ add_library(sonus_exhale SHARED
     ${EXHALE_APP_SOURCES}
     exhale_bridge.cpp
     opus_bridge.cpp
+    lame_bridge.cpp
     mediainfo_bridge.cpp
     exhale_jni.cpp
 )
@@ -290,6 +338,7 @@ target_include_directories(sonus_exhale PRIVATE
     "${EXHALE_DIR}/src/lib"
     "${EXHALE_DIR}/src/app"
     "${OPUS_SOURCE_DIR}/include"
+    "${LAME_SOURCE_DIR}/include"
     "${MEDIAINFO_SOURCE_DIR}/Source"
     "${ZENLIB_SOURCE_DIR}/Source"
     "${CMAKE_CURRENT_SOURCE_DIR}"
@@ -300,4 +349,4 @@ target_compile_options(sonus_exhale PRIVATE -O2)
 
 find_library(log-lib log)
 find_library(dl-lib dl)
-target_link_libraries(sonus_exhale opus mediainfo zen z ${log-lib} ${dl-lib})
+target_link_libraries(sonus_exhale opus mp3lame mediainfo zen z ${log-lib} ${dl-lib})
