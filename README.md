@@ -1,7 +1,5 @@
 # Sonus Encoder `v1.1` — On-Device Android Audio Studio (`arm64-v8a`)
 
-> **GitHub Description:** Offline Android audio & video-stream encoding studio (`arm64-v8a`) — xHE-AAC, MPEG-D USAC, HE-AAC v2, Opus 1.6.1, LAME 4.0 MP3, FLAC, lossless stream extraction & MediaInfoLib v26.10.
-
 Convert audio files and multi-track video audio streams directly on your Android device — **100% offline**, zero cloud uploads, built with Jetpack Compose Material 3 (Dynamic Color), AndroidX Media3 + FFmpeg software decoders, and native C++17 NDK encoders.
 
 See **[CHANGELOG.md](./CHANGELOG.md)** for full `v1.1` release notes.
