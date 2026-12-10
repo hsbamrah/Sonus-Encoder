@@ -1441,7 +1441,7 @@ private fun EncodingStudioSheetContent(
                             "Android 15+ native xHE-AAC encoder not detected on this device; exhale v1.2.2 works universally."
                         }
                     } else {
-                        "Embedded C++17 exhale v1.2.2 eSBR encoder · Works on all Android 8+ devices, supports Mono, Stereo & 5.1."
+                        "Embedded C++17 exhale v1.2.2 eSBR encoder · Works on all Android 8+ devices, supports Mono & Stereo."
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.onSurfaceVariant
@@ -1452,19 +1452,50 @@ private fun EncodingStudioSheetContent(
         // Channels (placed before Bitrate so changing Mono/Stereo/5.1 immediately shows updated bitrate chips below!)
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text("Channels", style = MaterialTheme.typography.labelLarge, color = colors.onSurfaceVariant)
+            val maxStereoOnly = settings.format == TargetFormat.XHE_AAC || settings.format == TargetFormat.MP3
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 allowedChannels.forEach { ch ->
                     val sel = settings.channels == ch
+                    val chipLabel = if (ch == ChannelOption.AUTO && maxStereoOnly) {
+                        "Auto (Max Stereo)"
+                    } else {
+                        ch.label
+                    }
                     Surface(
                         shape = CircleShape,
                         color = if (sel) colors.primaryContainer else colors.surfaceContainerHighest,
                         modifier = Modifier.clickable { onSelectChannels(ch) }
                     ) {
                         Text(
-                            ch.label,
+                            chipLabel,
                             style = MaterialTheme.typography.labelMedium,
                             color = if (sel) colors.onPrimaryContainer else colors.onSurface,
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                        )
+                    }
+                }
+            }
+            if (settings.format == TargetFormat.XHE_AAC && settings.xheAacEngine == XheAacEngine.EXHALE) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = colors.secondaryContainer.copy(alpha = 0.55f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Info,
+                            contentDescription = null,
+                            tint = colors.onSecondaryContainer,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            "Exhale v1.2.2 cannot encode multichannel audio with eSBR. Please use USAC for 5.1 encoding.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.onSecondaryContainer
                         )
                     }
                 }
@@ -1860,33 +1891,145 @@ private fun AboutEncodersDialog(
     onDismiss: () -> Unit
 ) {
     val colors = MaterialTheme.colorScheme
+    val nativeXheSubtitle = if (versions.androidXheAacCapability.isSupported) {
+        "HE-AAC v2 (SBR+PS), FLAC & Native xHE-AAC (${versions.androidXheAacCapability.codecName})"
+    } else {
+        "HE-AAC v2 (SBR+PS) & FLAC · Native xHE-AAC needs Android 15+"
+    }
+
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("About Sonus Encoder") },
+        title = {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = colors.primaryContainer,
+                    modifier = Modifier.size(40.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Rounded.GraphicEq,
+                            contentDescription = null,
+                            tint = colors.onPrimaryContainer,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                }
+                Column {
+                    Text(
+                        "Sonus Encoder",
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
+                    )
+                    Text(
+                        "v1.1 · On-Device Studio · arm64-v8a",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.onSurfaceVariant
+                    )
+                }
+            }
+        },
         text = {
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Text(
-                    "100% on-device audio & video-stream encoding studio with xHE-AAC, USAC, HE-AAC v2, Opus, MP3 (LAME), FLAC, lossless audio stream extraction, and MediaInfo inspection.",
+                    "100% offline audio & video-stream encoding studio with lossless stream extraction and native MediaInfo inspection.",
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.onSurfaceVariant
                 )
-                AboutItem("xHE-AAC & MPEG-D USAC", versions.exhaleVersion)
-                AboutItem("HE-AAC v2 / FLAC", "Native MediaCodec HE-AAC v2 (SBR + PS) & RFC 9639 FLAC Lossless")
-                AboutItem("Opus", versions.opusVersion)
-                AboutItem("MP3 (Legacy Devices)", versions.lameVersion)
-                AboutItem("Software Decoders", versions.ffmpegVersion)
-                AboutItem("MediaInfo", versions.mediaInfoVersion)
-                AboutItem(
-                    "Android Native xHE-AAC",
-                    if (versions.androidXheAacCapability.isSupported) {
-                        "Available (${versions.androidXheAacCapability.codecName})"
-                    } else {
-                        "Requires Android 15+ platform codec (exhale v1.2.2 active)"
+
+                AboutSectionHeader("Audio Encoders")
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = colors.surfaceContainerLow,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column {
+                        AboutLibraryRow(
+                            name = "exhale v1.2.2",
+                            releaseDate = "Dec 20, 2025",
+                            role = "xHE-AAC (eSBR) & MPEG-D USAC",
+                            runtimeVersion = versions.exhaleVersion
+                        )
+                        HorizontalDivider(
+                            modifier = Modifier.padding(horizontal = 12.dp),
+                            color = colors.outlineVariant.copy(alpha = 0.45f)
+                        )
+                        AboutLibraryRow(
+                            name = "libopus 1.6.1",
+                            releaseDate = "Jan 14, 2026",
+                            role = "Opus VBR (RFC 6716 / 7845)",
+                            runtimeVersion = versions.opusVersion
+                        )
+                        HorizontalDivider(
+                            modifier = Modifier.padding(horizontal = 12.dp),
+                            color = colors.outlineVariant.copy(alpha = 0.45f)
+                        )
+                        AboutLibraryRow(
+                            name = "LAME 4.0",
+                            releaseDate = "Jul 11, 2026",
+                            role = "MPEG-1/2 Layer III MP3 CBR",
+                            runtimeVersion = versions.lameVersion
+                        )
+                        HorizontalDivider(
+                            modifier = Modifier.padding(horizontal = 12.dp),
+                            color = colors.outlineVariant.copy(alpha = 0.45f)
+                        )
+                        AboutLibraryRow(
+                            name = "Android MediaCodec",
+                            releaseDate = "Oct 2024",
+                            role = nativeXheSubtitle
+                        )
                     }
-                )
+                }
+
+                AboutSectionHeader("Decoders & Inspection")
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = colors.surfaceContainerLow,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column {
+                        AboutLibraryRow(
+                            name = "AndroidX Media3 1.9.0",
+                            releaseDate = "Dec 17, 2025",
+                            role = "ExoPlayer Playback & Container Demuxers"
+                        )
+                        HorizontalDivider(
+                            modifier = Modifier.padding(horizontal = 12.dp),
+                            color = colors.outlineVariant.copy(alpha = 0.45f)
+                        )
+                        AboutLibraryRow(
+                            name = "Jellyfin FFmpeg 1.9.0+1",
+                            releaseDate = "Dec 29, 2025",
+                            role = "Dolby AC-3/E-AC-3, DTS, TrueHD & FLAC Decode",
+                            runtimeVersion = versions.ffmpegVersion
+                        )
+                        HorizontalDivider(
+                            modifier = Modifier.padding(horizontal = 12.dp),
+                            color = colors.outlineVariant.copy(alpha = 0.45f)
+                        )
+                        AboutLibraryRow(
+                            name = "MediaInfoLib v26.10",
+                            releaseDate = "Oct 6, 2026",
+                            role = "Container & Bitstream Metadata Inspector",
+                            runtimeVersion = versions.mediaInfoVersion
+                        )
+                        HorizontalDivider(
+                            modifier = Modifier.padding(horizontal = 12.dp),
+                            color = colors.outlineVariant.copy(alpha = 0.45f)
+                        )
+                        AboutLibraryRow(
+                            name = "ZenLib v0.4.41",
+                            releaseDate = "Apr 5, 2023",
+                            role = "MediaInfo Core Utility Library"
+                        )
+                    }
+                }
             }
         },
         confirmButton = {
@@ -1896,19 +2039,67 @@ private fun AboutEncodersDialog(
 }
 
 @Composable
-private fun AboutItem(title: String, detail: String) {
+private fun AboutSectionHeader(title: String) {
+    Text(
+        text = title.uppercase(Locale.US),
+        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+        color = MaterialTheme.colorScheme.primary,
+        modifier = Modifier.padding(start = 4.dp)
+    )
+}
+
+@Composable
+private fun AboutLibraryRow(
+    name: String,
+    releaseDate: String,
+    role: String,
+    runtimeVersion: String? = null
+) {
     val colors = MaterialTheme.colorScheme
-    Surface(
-        shape = RoundedCornerShape(14.dp),
-        color = colors.surfaceContainerLow,
-        modifier = Modifier.fillMaxWidth()
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(3.dp)
     ) {
-        Column(modifier = Modifier.padding(10.dp)) {
-            Text(title, style = MaterialTheme.typography.labelLarge)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
             Text(
-                detail,
-                style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                color = colors.primary
+                text = name,
+                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                color = colors.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = colors.surfaceContainerHighest
+            ) {
+                Text(
+                    text = releaseDate,
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                    color = colors.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                )
+            }
+        }
+        Text(
+            text = role,
+            style = MaterialTheme.typography.bodySmall,
+            color = colors.onSurfaceVariant
+        )
+        if (!runtimeVersion.isNullOrBlank()) {
+            Text(
+                text = runtimeVersion,
+                style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                color = colors.primary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
         }
     }

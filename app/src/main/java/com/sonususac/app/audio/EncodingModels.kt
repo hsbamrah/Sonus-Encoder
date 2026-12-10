@@ -30,10 +30,10 @@ enum class TargetFormat(val label: String, val shortLabel: String, val standard:
         description = "Open royalty-free hybrid SILK + CELT codec (libopus 1.6.1 VBR, complexity 10, 6–510 kbps)."
     ),
     MP3(
-        label = "MP3 (LAME 3.100)",
+        label = "MP3 (LAME 4.0)",
         shortLabel = "MP3",
         standard = "ISO/IEC 11172-3 MPEG Layer III",
-        description = "Universal CBR MP3 via LAME 3.100 (32–320 kbps) with ID3v2 tags for older devices, car stereos, and legacy players."
+        description = "Universal CBR MP3 via LAME 4.0 (32–320 kbps) with ID3v2 tags for older devices, car stereos, and legacy players."
     ),
     FLAC(
         label = "FLAC (Lossless)",
@@ -324,7 +324,7 @@ object EncodingCatalog {
     }
 
     fun channelsFor(settings: EncodingSettings): List<ChannelOption> =
-        if (isAndroidNativeXheAac(settings) || settings.format == TargetFormat.MP3) {
+        if (settings.format == TargetFormat.XHE_AAC || settings.format == TargetFormat.MP3) {
             listOf(ChannelOption.AUTO, ChannelOption.MONO, ChannelOption.STEREO)
         } else {
             ChannelOption.entries
@@ -350,6 +350,13 @@ object EncodingCatalog {
         format == TargetFormat.FLAC -> 0..0
         format == TargetFormat.XHE_AAC && xheAacEngine == XheAacEngine.ANDROID_MEDIACODEC ->
             if (channels <= 1) 12..200 else 16..ANDROID_XHE_MAX_KBPS
+        format == TargetFormat.XHE_AAC ->
+            if (channels <= 1) 18..54 else 36..108
+        format == TargetFormat.USAC -> when {
+            channels <= 1 -> 24..96
+            channels >= 6 -> 120..480
+            else -> 48..192
+        }
         format == TargetFormat.HE_AAC_V2 -> when {
             channels <= 1 -> 16..64
             channels >= 6 -> 96..256
@@ -457,7 +464,7 @@ object EncodingCatalog {
         if (settings.format == TargetFormat.MP3) {
             val kbps = resolveTargetBitrateKbps(settings, channels)
             val chNote = if (channels <= 1) "Mono" else "Joint Stereo"
-            return "LAME 3.100 MP3 $kbps kbps CBR ($chNote) · Plays on old phones, car stereos & legacy players"
+            return "LAME 4.0 MP3 $kbps kbps CBR ($chNote) · Plays on old phones, car stereos & legacy players"
         }
         if (isAndroidNativeXheAac(settings) && settings.customBitrateKbps != null) {
             val range = bitrateRangeFor(TargetFormat.XHE_AAC, channels, XheAacEngine.ANDROID_MEDIACODEC)
@@ -509,11 +516,9 @@ object EncodingCatalog {
         sourceChannels: Int,
         option: ChannelOption,
         format: TargetFormat = TargetFormat.XHE_AAC,
-        xheAacEngine: XheAacEngine = XheAacEngine.EXHALE
+        @Suppress("UNUSED_PARAMETER") xheAacEngine: XheAacEngine = XheAacEngine.EXHALE
     ): Int {
-        if ((format == TargetFormat.XHE_AAC && xheAacEngine == XheAacEngine.ANDROID_MEDIACODEC) ||
-            format == TargetFormat.MP3
-        ) {
+        if (format == TargetFormat.XHE_AAC || format == TargetFormat.MP3) {
             return when (option) {
                 ChannelOption.MONO -> 1
                 ChannelOption.STEREO -> 2

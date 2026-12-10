@@ -1,11 +1,11 @@
 #ifndef SONUS_LAME_CONFIG_H
 #define SONUS_LAME_CONFIG_H
 
-/* Minimal portable config.h for building libmp3lame 3.100 on Android NDK (32-bit & 64-bit) */
+/* Minimal portable config.h for building libmp3lame 4.0 on Android NDK (arm64-v8a) */
 #define PACKAGE "lame"
 #define PACKAGE_NAME "lame"
-#define PACKAGE_VERSION "3.100"
-#define VERSION "3.100"
+#define PACKAGE_VERSION "4.0"
+#define VERSION "4.0"
 
 #define STDC_HEADERS 1
 #define HAVE_STDINT_H 1

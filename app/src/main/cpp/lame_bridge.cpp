@@ -89,7 +89,7 @@ std::string getSonusLameVersion() {
     if (ver != nullptr && ver[0] != '\0') {
         return std::string("LAME ") + ver + " (MPEG-1/2 Layer III MP3)";
     }
-    return "LAME 3.100 (MPEG-1/2 Layer III MP3)";
+    return "LAME 4.0 (MPEG-1/2 Layer III MP3)";
 }
 
 LameBridgeResult runLameMp3Encode(

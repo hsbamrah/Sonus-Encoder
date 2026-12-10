@@ -104,7 +104,7 @@ function(sonus_ensure_dependency DEP_NAME DEST_DIR READY_REL_PATH PRIMARY_URL FA
     message(STATUS "[Sonus] Ready: ${DEP_NAME} -> ${DEST_DIR}")
 endfunction()
 
-# Fetch libopus 1.6.1, LAME 3.100, ZenLib 0.4.41, and MediaInfoLib 26.10 into third_party/
+# Fetch libopus 1.6.1, LAME 4.0, ZenLib 0.4.41, and MediaInfoLib 26.10 into third_party/
 set(OPUS_SOURCE_DIR "${SONUS_THIRD_PARTY_DIR}/opus")
 set(LAME_SOURCE_DIR "${SONUS_THIRD_PARTY_DIR}/lame")
 set(ZENLIB_SOURCE_DIR "${SONUS_THIRD_PARTY_DIR}/ZenLib")
@@ -122,11 +122,11 @@ if(NOT EXISTS "${OPUS_SOURCE_DIR}/package_version")
 endif()
 
 sonus_ensure_dependency(
-    "lame-3.100"
+    "lame-4.0"
     "${LAME_SOURCE_DIR}"
     "libmp3lame/lame.c"
-    "https://deb.debian.org/debian/pool/main/l/lame/lame_3.100.orig.tar.gz"
-    "https://downloads.sourceforge.net/project/lame/lame/3.100/lame-3.100.tar.gz"
+    "https://downloads.sourceforge.net/project/lame/lame/4.0/lame-4.0.tar.gz"
+    "https://downloads.sourceforge.net/lame/lame-4.0.tar.gz"
 )
 
 sonus_ensure_dependency(
@@ -253,7 +253,7 @@ add_subdirectory(
 target_compile_options(zen PRIVATE -fPIC -O2)
 target_compile_options(mediainfo PRIVATE -fPIC -O2)
 
-# 2b. Build LAME 3.100 static MP3 encoder library (encoder-only, no mpglib/frontend)
+# 2b. Build LAME 4.0 static MP3 encoder library (encoder-only, no mpglib/frontend)
 set(LAME_LIB_SOURCES
     "${LAME_SOURCE_DIR}/libmp3lame/VbrTag.c"
     "${LAME_SOURCE_DIR}/libmp3lame/bitstream.c"
@@ -291,7 +291,7 @@ target_compile_options(mp3lame PRIVATE
     -Wno-error=int-conversion
 )
 
-# 3. Build exhale 1.2.2 + Opus 1.6.1 + LAME 3.100 + MediaInfoLib 26.10 unified JNI shared library
+# 3. Build exhale 1.2.2 + Opus 1.6.1 + LAME 4.0 + MediaInfoLib 26.10 unified JNI shared library
 set(EXHALE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/exhale")
 
 set(EXHALE_LIB_SOURCES

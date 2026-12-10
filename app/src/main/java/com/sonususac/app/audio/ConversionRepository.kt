@@ -94,6 +94,58 @@ class ConversionRepository(private val context: Context) {
         MediaInfoInspector.inspectFile(file, displayName)
     }
 
+    private fun encodedCacheDir(): File = File(context.cacheDir, "encoded").apply { mkdirs() }
+
+    private fun buildJobId(projectId: String): String {
+        val safeId = projectId.replace(Regex("[^a-zA-Z0-9_-]"), "").take(48)
+        return if (safeId.isNotEmpty()) {
+            "proj_${safeId}_${UUID.randomUUID()}"
+        } else {
+            UUID.randomUUID().toString()
+        }
+    }
+
+    /**
+     * Immediately removes all cached output and temporary files associated with a deleted project.
+     */
+    suspend fun deleteProjectCache(
+        projectId: String,
+        outputFile: File? = null,
+        clearAllIfQueueEmpty: Boolean = false
+    ) = withContext(Dispatchers.IO) {
+        try {
+            if (outputFile != null) {
+                val baseName = outputFile.name
+                val parent = outputFile.parentFile
+                try {
+                    if (outputFile.exists()) outputFile.delete()
+                } catch (_: Exception) {
+                }
+                if (parent != null && parent.isDirectory) {
+                    parent.listFiles()?.forEach { sibling ->
+                        if (sibling.name.startsWith("$baseName.") || sibling.name == baseName) {
+                            try { sibling.delete() } catch (_: Exception) {}
+                        }
+                    }
+                }
+            }
+
+            val workDir = File(context.cacheDir, "encoded")
+            if (workDir.exists() && workDir.isDirectory) {
+                val safeId = projectId.replace(Regex("[^a-zA-Z0-9_-]"), "").take(48)
+                val marker = if (safeId.isNotEmpty()) "proj_${safeId}_" else ""
+                workDir.listFiles()?.forEach { cached ->
+                    val shouldDelete = clearAllIfQueueEmpty ||
+                        (marker.isNotEmpty() && cached.name.contains(marker))
+                    if (shouldDelete) {
+                        try { cached.delete() } catch (_: Exception) {}
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
     /**
      * Standalone lossless audio stream extraction (kept separate from codec encoding).
      */
@@ -102,84 +154,94 @@ class ConversionRepository(private val context: Context) {
         originalName: String,
         inputSizeBytes: Long,
         preferredAudioStreamOrder: Int = 0,
+        projectId: String = "",
         onProgress: (ConversionProgressUpdate) -> Unit
     ): ConversionOutput = withContext(Dispatchers.IO) {
-        val workDir = File(context.cacheDir, "encoded").apply { mkdirs() }
-        val jobId = UUID.randomUUID().toString()
+        val workDir = encodedCacheDir()
+        val jobId = buildJobId(projectId)
         val startMs = System.currentTimeMillis()
 
-        onProgress(
-            ConversionProgressUpdate(
-                phase = ConversionPhase.ENCODING,
-                stageLabel = "Extracting audio stream (0%)",
-                decodePercent = 0,
-                encodePercent = 0
-            )
-        )
-        val extracted = AudioStreamExtractor.extractLossless(
-            context = context,
-            sourceUri = sourceUri,
-            originalName = originalName,
-            workDir = workDir,
-            jobId = jobId,
-            inputSizeBytes = inputSizeBytes,
-            preferredAudioStreamOrder = preferredAudioStreamOrder,
-            onProgressPercent = { pct ->
-                val clamped = pct.coerceIn(0, 100)
-                onProgress(
-                    ConversionProgressUpdate(
-                        phase = ConversionPhase.ENCODING,
-                        stageLabel = "Extracting audio stream ($clamped%)",
-                        decodePercent = clamped,
-                        encodePercent = clamped
-                    )
+        try {
+            onProgress(
+                ConversionProgressUpdate(
+                    phase = ConversionPhase.ENCODING,
+                    stageLabel = "Extracting audio stream (0%)",
+                    decodePercent = 0,
+                    encodePercent = 0
                 )
+            )
+            val extracted = AudioStreamExtractor.extractLossless(
+                context = context,
+                sourceUri = sourceUri,
+                originalName = originalName,
+                workDir = workDir,
+                jobId = jobId,
+                inputSizeBytes = inputSizeBytes,
+                preferredAudioStreamOrder = preferredAudioStreamOrder,
+                onProgressPercent = { pct ->
+                    val clamped = pct.coerceIn(0, 100)
+                    onProgress(
+                        ConversionProgressUpdate(
+                            phase = ConversionPhase.ENCODING,
+                            stageLabel = "Extracting audio stream ($clamped%)",
+                            decodePercent = clamped,
+                            encodePercent = clamped
+                        )
+                    )
+                }
+            )
+            onProgress(
+                ConversionProgressUpdate(
+                    phase = ConversionPhase.INSPECTING,
+                    stageLabel = "Finalizing extracted stream...",
+                    decodePercent = 100,
+                    encodePercent = 100
+                )
+            )
+            val peaks = AudioDspProcessor.generateWaveformPreview(extracted.outputFile, 40)
+            onProgress(
+                ConversionProgressUpdate(
+                    phase = ConversionPhase.COMPLETED,
+                    stageLabel = "Extracted",
+                    decodePercent = 100,
+                    encodePercent = 100
+                )
+            )
+            ConversionOutput(
+                outputFile = extracted.outputFile,
+                outputFilename = extracted.outputFilename,
+                mimeType = extracted.mimeType,
+                inputSizeBytes = inputSizeBytes,
+                outputSizeBytes = extracted.outputFile.length(),
+                elapsedMs = System.currentTimeMillis() - startMs,
+                resolvedSampleRateHz = extracted.sampleRateHz,
+                resolvedChannels = extracted.channels,
+                effectiveTargetKbps = extracted.averageBitrateKbps?.toInt() ?: 0,
+                encoderEngineLabel = extracted.codecLabel,
+                exhaleStats = ExhaleStats(
+                    averageBitrateKbps = extracted.averageBitrateKbps,
+                    rawLog = "Lossless audio stream extraction (zero re-encoding)."
+                ),
+                inspection = Mp4InspectionSummary(
+                    majorBrand = extracted.outputFilename.substringAfterLast('.', "copy").uppercase(),
+                    codecString = extracted.codecLabel,
+                    audioObjectType = null,
+                    isUsacVerified = false,
+                    isOpusVerified = false,
+                    atoms = emptyList()
+                ),
+                waveformPeaks = peaks,
+                durationMs = extracted.durationMs,
+                isExtractedStream = true
+            )
+        } catch (t: Throwable) {
+            workDir.listFiles()?.forEach { f ->
+                if (f.name.startsWith(jobId)) {
+                    try { f.delete() } catch (_: Exception) {}
+                }
             }
-        )
-        onProgress(
-            ConversionProgressUpdate(
-                phase = ConversionPhase.INSPECTING,
-                stageLabel = "Finalizing extracted stream...",
-                decodePercent = 100,
-                encodePercent = 100
-            )
-        )
-        val peaks = AudioDspProcessor.generateWaveformPreview(extracted.outputFile, 40)
-        onProgress(
-            ConversionProgressUpdate(
-                phase = ConversionPhase.COMPLETED,
-                stageLabel = "Extracted",
-                decodePercent = 100,
-                encodePercent = 100
-            )
-        )
-        ConversionOutput(
-            outputFile = extracted.outputFile,
-            outputFilename = extracted.outputFilename,
-            mimeType = extracted.mimeType,
-            inputSizeBytes = inputSizeBytes,
-            outputSizeBytes = extracted.outputFile.length(),
-            elapsedMs = System.currentTimeMillis() - startMs,
-            resolvedSampleRateHz = extracted.sampleRateHz,
-            resolvedChannels = extracted.channels,
-            effectiveTargetKbps = extracted.averageBitrateKbps?.toInt() ?: 0,
-            encoderEngineLabel = extracted.codecLabel,
-            exhaleStats = ExhaleStats(
-                averageBitrateKbps = extracted.averageBitrateKbps,
-                rawLog = "Lossless audio stream extraction (zero re-encoding)."
-            ),
-            inspection = Mp4InspectionSummary(
-                majorBrand = extracted.outputFilename.substringAfterLast('.', "copy").uppercase(),
-                codecString = extracted.codecLabel,
-                audioObjectType = null,
-                isUsacVerified = false,
-                isOpusVerified = false,
-                atoms = emptyList()
-            ),
-            waveformPeaks = peaks,
-            durationMs = extracted.durationMs,
-            isExtractedStream = true
-        )
+            throw t
+        }
     }
 
     suspend fun convertOnDevice(
@@ -190,10 +252,11 @@ class ConversionRepository(private val context: Context) {
         processingOptions: ItemProcessingOptions = ItemProcessingOptions(),
         metadataTags: AudioMetadataTags = AudioMetadataTags(),
         coverArtBytes: ByteArray? = null,
+        projectId: String = "",
         onProgress: (ConversionProgressUpdate) -> Unit
     ): ConversionOutput = withContext(Dispatchers.IO) {
-        val workDir = File(context.cacheDir, "encoded").apply { mkdirs() }
-        val jobId = UUID.randomUUID().toString()
+        val workDir = encodedCacheDir()
+        val jobId = buildJobId(projectId)
         val tempWav = File(workDir, "tmp_$jobId.wav")
         val outputName = EncodingCatalog.buildOutputName(
             originalName,
@@ -374,7 +437,7 @@ class ConversionRepository(private val context: Context) {
                         averageBitrateKbps = avgKbps,
                         rawLog = nativeRes.log
                     )
-                    engineLabel = "LAME 3.100 MP3"
+                    engineLabel = "LAME 4.0 MP3"
                 }
 
                 else -> {
@@ -467,6 +530,12 @@ class ConversionRepository(private val context: Context) {
                 waveformPeaks = peaks,
                 durationMs = dspResult?.durationMs ?: decoded.durationMs
             )
+        } catch (t: Throwable) {
+            try {
+                if (outputFile.exists()) outputFile.delete()
+            } catch (_: Exception) {
+            }
+            throw t
         } finally {
             if (tempWav.exists()) {
                 tempWav.delete()

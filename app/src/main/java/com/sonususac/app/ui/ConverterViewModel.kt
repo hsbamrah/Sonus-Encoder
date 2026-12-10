@@ -194,7 +194,7 @@ class ConverterViewModel(application: Application) : AndroidViewModel(applicatio
         val lameVer = try {
             SonusNativeEncoder.nativeGetLameVersion()
         } catch (_: Throwable) {
-            "LAME 3.100 (MPEG-1/2 Layer III MP3)"
+            "LAME 4.0 (MPEG-1/2 Layer III MP3)"
         }
         val mediaInfoVer = MediaInfoInspector.getLibraryVersion()
         val ffmpegVer = try {
@@ -491,15 +491,32 @@ class ConverterViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun removeItem(id: String) {
+        val target = _uiState.value.queue.firstOrNull { it.id == id }
+        val wasProcessing = target?.status == JobStatus.PROCESSING
+        if (wasProcessing) {
+            activeConversionJob?.cancel()
+            activeConversionJob = null
+            EncodingForegroundService.stop(appContext)
+        }
         val activeKey = _uiState.value.activePlaybackKey
         if (activeKey != null && activeKey.startsWith("$id:")) {
             stopPlayback()
         }
         coverArtMap.remove(id)
         _uiState.update { state ->
-            val target = state.queue.firstOrNull { it.id == id }
-            target?.output?.outputFile?.delete()
-            state.copy(queue = state.queue.filterNot { it.id == id })
+            state.copy(
+                isBatchRunning = if (wasProcessing) false else state.isBatchRunning,
+                queue = state.queue.filterNot { it.id == id }
+            )
+        }
+        val targetOutputFile = target?.output?.outputFile
+        val queueNowEmpty = _uiState.value.queue.isEmpty() && !_uiState.value.isBatchRunning
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.deleteProjectCache(
+                projectId = id,
+                outputFile = targetOutputFile,
+                clearAllIfQueueEmpty = queueNowEmpty
+            )
         }
     }
 
@@ -1115,6 +1132,7 @@ class ConverterViewModel(application: Application) : AndroidViewModel(applicatio
                 originalName = latestItem.displayName,
                 inputSizeBytes = latestItem.sizeBytes,
                 preferredAudioStreamOrder = latestItem.processingOptions.selectedAudioStreamOrder,
+                projectId = latestItem.id,
                 onProgress = { update ->
                     updateItem(item.id) {
                         it.copy(
@@ -1219,6 +1237,7 @@ class ConverterViewModel(application: Application) : AndroidViewModel(applicatio
                 processingOptions = latestItem.processingOptions,
                 metadataTags = latestItem.metadataTags,
                 coverArtBytes = coverArtMap[latestItem.id],
+                projectId = latestItem.id,
                 onProgress = { update ->
                     updateItem(item.id) {
                         it.copy(
