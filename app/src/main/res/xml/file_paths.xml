@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths>
     <cache-path name="encoded_audio" path="encoded/" />
+    <cache-path name="reencode_inputs" path="reencode_inputs/" />
 </paths>

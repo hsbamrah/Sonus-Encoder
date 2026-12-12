@@ -8,8 +8,14 @@ import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.core.content.IntentCompat
 import androidx.lifecycle.ViewModelProvider
+import com.sonususac.app.audio.EncodingForegroundService
+import com.sonususac.app.ui.AppThemeMode
 import com.sonususac.app.ui.ConverterScreen
 import com.sonususac.app.ui.ConverterViewModel
 import com.sonususac.app.ui.SonusTheme
@@ -32,7 +38,31 @@ class MainActivity : ComponentActivity() {
         }
 
         setContent {
-            SonusTheme {
+            val uiState by converterViewModel.uiState.collectAsState()
+            val systemDark = isSystemInDarkTheme()
+            val isDark = when (uiState.themeMode) {
+                AppThemeMode.SYSTEM -> systemDark
+                AppThemeMode.LIGHT -> false
+                AppThemeMode.DARK -> true
+            }
+
+            LaunchedEffect(isDark) {
+                val barStyle = if (isDark) {
+                    SystemBarStyle.dark(Color.TRANSPARENT)
+                } else {
+                    SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
+                }
+                enableEdgeToEdge(
+                    statusBarStyle = barStyle,
+                    navigationBarStyle = barStyle
+                )
+            }
+
+            SonusTheme(
+                themeMode = uiState.themeMode,
+                dynamicColor = uiState.useDynamicColor,
+                paletteSeed = uiState.paletteSeed
+            ) {
                 ConverterScreen(viewModel = converterViewModel)
             }
         }
@@ -42,6 +72,14 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         handleIncomingShareIntent(intent)
+    }
+
+    override fun onDestroy() {
+        if (isFinishing && ::converterViewModel.isInitialized) {
+            converterViewModel.cancelActiveConversion()
+            EncodingForegroundService.stop(applicationContext)
+        }
+        super.onDestroy()
     }
 
     private fun handleIncomingShareIntent(incoming: Intent?) {

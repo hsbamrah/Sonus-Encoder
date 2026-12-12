@@ -97,6 +97,8 @@ object AdditionalEncoders {
         inputWavFile: File,
         outputMp4File: File,
         bitrateKbps: Int,
+        aacProfileMode: Int = 0,
+        bitrateMode: Int = 0,
         onProgressPercent: (Int) -> Unit
     ): AndroidEncodeResult {
         if (outputMp4File.exists()) outputMp4File.delete()
@@ -109,22 +111,39 @@ object AdditionalEncoders {
             BufferedInputStream(FileInputStream(inputWavFile), 262144).use { wavIn ->
                 val wav = parseWavHeader(wavIn)
                 val bytesPerFrame = wav.channels * 2
-                val range = EncodingCatalog.bitrateRangeFor(TargetFormat.HE_AAC_V2, wav.channels)
-                val clampedKbps = bitrateKbps.coerceIn(range.first, range.last)
+                val maxKbps = if (aacProfileMode == 3) {
+                    if (wav.channels <= 1) 160 else 320
+                } else {
+                    EncodingCatalog.bitrateRangeFor(TargetFormat.HE_AAC_V2, wav.channels).last
+                }
+                val minKbps = EncodingCatalog.bitrateRangeFor(TargetFormat.HE_AAC_V2, wav.channels).first
+                val clampedKbps = bitrateKbps.coerceIn(minKbps, maxKbps)
 
-                // True HE-AAC v2 (SBR + Parametric Stereo) applies to Stereo <= 64 kbps;
-                // Mono, higher Stereo bitrates, and 5.1 surround use HE-AAC v1 (SBR).
-                val preferredProfiles: List<Pair<Int, String>> = if (wav.channels == 2 && clampedKbps <= 64) {
-                    listOf(
+                val preferredProfiles: List<Pair<Int, String>> = when (aacProfileMode) {
+                    1 -> listOf(
                         MediaCodecInfo.CodecProfileLevel.AACObjectHE_PS to "HE-AAC v2 (SBR+PS)",
                         MediaCodecInfo.CodecProfileLevel.AACObjectHE to "HE-AAC v1 (SBR)",
                         MediaCodecInfo.CodecProfileLevel.AACObjectLC to "AAC-LC Fallback"
                     )
-                } else {
-                    listOf(
+                    2 -> listOf(
                         MediaCodecInfo.CodecProfileLevel.AACObjectHE to "HE-AAC v1 (SBR)",
                         MediaCodecInfo.CodecProfileLevel.AACObjectLC to "AAC-LC Fallback"
                     )
+                    3 -> listOf(
+                        MediaCodecInfo.CodecProfileLevel.AACObjectLC to "AAC-LC"
+                    )
+                    else -> if (wav.channels == 2 && clampedKbps <= 64) {
+                        listOf(
+                            MediaCodecInfo.CodecProfileLevel.AACObjectHE_PS to "HE-AAC v2 (SBR+PS)",
+                            MediaCodecInfo.CodecProfileLevel.AACObjectHE to "HE-AAC v1 (SBR)",
+                            MediaCodecInfo.CodecProfileLevel.AACObjectLC to "AAC-LC Fallback"
+                        )
+                    } else {
+                        listOf(
+                            MediaCodecInfo.CodecProfileLevel.AACObjectHE to "HE-AAC v1 (SBR)",
+                            MediaCodecInfo.CodecProfileLevel.AACObjectLC to "AAC-LC Fallback"
+                        )
+                    }
                 }
 
                 var activeProfileLabel = "HE-AAC v2"
@@ -135,18 +154,30 @@ object AdditionalEncoders {
                 for ((aacProfile, profileLabel) in preferredProfiles) {
                     var candidate: MediaCodec? = null
                     try {
-                        val format = MediaFormat.createAudioFormat(
-                            MediaFormat.MIMETYPE_AUDIO_AAC,
-                            wav.sampleRate,
-                            wav.channels
-                        ).apply {
-                            setInteger(MediaFormat.KEY_BIT_RATE, clampedKbps * 1000)
-                            setInteger(MediaFormat.KEY_AAC_PROFILE, aacProfile)
-                            setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, max(16384, wav.channels * 4096))
-                        }
+                        fun buildFormat(applyBitrateMode: Boolean): MediaFormat =
+                            MediaFormat.createAudioFormat(
+                                MediaFormat.MIMETYPE_AUDIO_AAC,
+                                wav.sampleRate,
+                                wav.channels
+                            ).apply {
+                                setInteger(MediaFormat.KEY_BIT_RATE, clampedKbps * 1000)
+                                setInteger(MediaFormat.KEY_AAC_PROFILE, aacProfile)
+                                setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, max(16384, wav.channels * 4096))
+                                if (applyBitrateMode && bitrateMode == 1) {
+                                    setInteger(
+                                        MediaFormat.KEY_BITRATE_MODE,
+                                        MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
+                                    )
+                                }
+                            }
                         candidate = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
                         codecName = try { candidate.name } catch (_: Exception) { "Android MediaCodec" }
-                        candidate.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                        try {
+                            candidate.configure(buildFormat(applyBitrateMode = bitrateMode == 1), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                        } catch (_: Throwable) {
+                            candidate.reset()
+                            candidate.configure(buildFormat(applyBitrateMode = false), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                        }
                         candidate.start()
                         codec = candidate
                         activeProfileLabel = profileLabel
@@ -179,6 +210,9 @@ object AdditionalEncoders {
                 val staging = ByteArray(16384)
 
                 while (!outputDone) {
+                    if (Thread.currentThread().isInterrupted) {
+                        throw InterruptedException("HE-AAC encoding cancelled.")
+                    }
                     if (!inputDone) {
                         val inIdx = codec!!.dequeueInputBuffer(5_000)
                         if (inIdx >= 0) {
@@ -298,12 +332,17 @@ object AdditionalEncoders {
     fun encodeFlac(
         inputWavFile: File,
         outputFlacFile: File,
+        compressionLevel: Int = 5,
         onProgressPercent: (Int) -> Unit
     ): AndroidEncodeResult {
+        val clampedLevel = compressionLevel.coerceIn(0, 8)
         val codecName = findFlacEncoderName()
         if (codecName != null) {
             try {
-                return encodeFlacWithMediaCodec(codecName, inputWavFile, outputFlacFile, onProgressPercent)
+                return encodeFlacWithMediaCodec(codecName, inputWavFile, outputFlacFile, clampedLevel, onProgressPercent)
+            } catch (ie: InterruptedException) {
+                if (outputFlacFile.exists()) outputFlacFile.delete()
+                throw ie
             } catch (_: Throwable) {
                 if (outputFlacFile.exists()) outputFlacFile.delete()
             }
@@ -315,6 +354,7 @@ object AdditionalEncoders {
         codecName: String,
         inputWavFile: File,
         outputFlacFile: File,
+        compressionLevel: Int,
         onProgressPercent: (Int) -> Unit
     ): AndroidEncodeResult {
         if (outputFlacFile.exists()) outputFlacFile.delete()
@@ -329,7 +369,7 @@ object AdditionalEncoders {
                     wav.sampleRate,
                     wav.channels
                 ).apply {
-                    setInteger(MediaFormat.KEY_FLAC_COMPRESSION_LEVEL, 5)
+                    setInteger(MediaFormat.KEY_FLAC_COMPRESSION_LEVEL, compressionLevel.coerceIn(0, 8))
                     setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, max(16384, wav.channels * 4096))
                 }
 
@@ -351,6 +391,9 @@ object AdditionalEncoders {
 
                 BufferedOutputStream(FileOutputStream(outputFlacFile), 524288).use { bos ->
                     while (!outputDone) {
+                        if (Thread.currentThread().isInterrupted) {
+                            throw InterruptedException("FLAC encoding cancelled.")
+                        }
                         if (!inputDone) {
                             val inIdx = codec!!.dequeueInputBuffer(5_000)
                             if (inIdx >= 0) {
@@ -434,7 +477,7 @@ object AdditionalEncoders {
                         averageBitrateKbps = avgKbps,
                         integratedLoudnessLufs = lufs,
                         samplePeakDbfs = peak,
-                        rawLog = "FLAC Lossless ($codecName) · Level 5"
+                        rawLog = "FLAC Lossless ($codecName) · Level ${compressionLevel.coerceIn(0, 8)}"
                     ),
                     codecName = "FLAC Lossless ($codecName)"
                 )
@@ -490,6 +533,9 @@ object AdditionalEncoders {
                 bos.write(ByteArray(42))
 
                 while (framesEncoded < totalFrames) {
+                    if (Thread.currentThread().isInterrupted) {
+                        throw InterruptedException("FLAC encoding cancelled.")
+                    }
                     val toFrames = min(blockSize.toLong(), totalFrames - framesEncoded).toInt()
                     val toBytes = toFrames * bytesPerFrame
                     val n = readExact(wavIn, pcmBlock, 0, toBytes)

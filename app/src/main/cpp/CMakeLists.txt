@@ -346,6 +346,7 @@ target_include_directories(sonus_exhale PRIVATE
 
 target_compile_definitions(sonus_exhale PRIVATE UNICODE _UNICODE)
 target_compile_options(sonus_exhale PRIVATE -O2)
+target_link_options(sonus_exhale PRIVATE "-Wl,-z,max-page-size=16384")
 
 find_library(log-lib log)
 find_library(dl-lib dl)

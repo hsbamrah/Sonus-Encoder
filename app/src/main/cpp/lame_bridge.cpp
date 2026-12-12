@@ -3,6 +3,7 @@
 #include <lame.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -10,6 +11,8 @@
 #include <vector>
 
 namespace {
+
+std::atomic<bool> gLameCancelRequested(false);
 
 struct WavHeaderInfo {
     uint16_t audioFormat = 0;
@@ -84,6 +87,14 @@ bool parseWavHeader(FILE* fp, WavHeaderInfo& out) {
 
 } // namespace
 
+void requestLameCancel() {
+    gLameCancelRequested.store(true);
+}
+
+void clearLameCancel() {
+    gLameCancelRequested.store(false);
+}
+
 std::string getSonusLameVersion() {
     const char* ver = get_lame_version();
     if (ver != nullptr && ver[0] != '\0') {
@@ -96,9 +107,11 @@ LameBridgeResult runLameMp3Encode(
     int bitrateKbps,
     const std::string& inputWavPath,
     const std::string& outputMp3Path,
+    const LameEncodeOptions& options,
     const LameId3Tags& tags,
     const std::function<void(int)>& progressCallback
 ) {
+    clearLameCancel();
     std::ostringstream log;
 
     FILE* inFp = std::fopen(inputWavPath.c_str(), "rb");
@@ -119,6 +132,8 @@ LameBridgeResult runLameMp3Encode(
     }
 
     const int clampedBitrate = std::max(32, std::min(320, bitrateKbps));
+    const int clampedVbrQ = std::max(0, std::min(9, options.vbrQuality));
+    const int clampedAlgoQ = std::max(0, std::min(9, options.algorithmQuality));
 
     lame_t gfp = lame_init();
     if (gfp == nullptr) {
@@ -130,14 +145,41 @@ LameBridgeResult runLameMp3Encode(
     lame_set_in_samplerate(gfp, static_cast<int>(wav.sampleRate));
     lame_set_out_samplerate(gfp, static_cast<int>(wav.sampleRate));
     lame_set_num_channels(gfp, static_cast<int>(wav.channels));
-    lame_set_mode(gfp, wav.channels == 1 ? MONO : JOINT_STEREO);
-    lame_set_VBR(gfp, vbr_off);
-    lame_set_brate(gfp, clampedBitrate);
-    lame_set_quality(gfp, 2); // High quality psychoacoustic model
+
+    if (wav.channels == 1) {
+        lame_set_mode(gfp, MONO);
+    } else if (options.stereoMode == 1) {
+        lame_set_mode(gfp, STEREO);
+    } else if (options.stereoMode == 2) {
+        lame_set_mode(gfp, JOINT_STEREO);
+        lame_set_force_ms(gfp, 1);
+    } else {
+        lame_set_mode(gfp, JOINT_STEREO);
+    }
+
+    std::string modeSummary;
+    if (options.rateMode == 1) {
+        lame_set_VBR(gfp, vbr_default);
+        lame_set_VBR_q(gfp, clampedVbrQ);
+        modeSummary = "VBR V" + std::to_string(clampedVbrQ);
+    } else if (options.rateMode == 2) {
+        lame_set_VBR(gfp, vbr_abr);
+        lame_set_VBR_mean_bitrate_kbps(gfp, clampedBitrate);
+        modeSummary = std::to_string(clampedBitrate) + " kbps ABR";
+    } else {
+        lame_set_VBR(gfp, vbr_off);
+        lame_set_brate(gfp, clampedBitrate);
+        modeSummary = std::to_string(clampedBitrate) + " kbps CBR";
+    }
+
+    lame_set_quality(gfp, clampedAlgoQ);
+    if (options.lowpassHz > 0) {
+        lame_set_lowpassfreq(gfp, options.lowpassHz);
+    }
     lame_set_bWriteVbrTag(gfp, 1); // Write Info/Xing header for accurate duration & seeking
     lame_set_write_id3tag_automatic(gfp, 0);
 
-    // Prepare ID3v2 tags (for maximum compatibility with legacy players & car stereos)
+    // Prepare ID3v2 tags + optional cover art
     id3tag_init(gfp);
     id3tag_add_v2(gfp);
     id3tag_v2_only(gfp);
@@ -147,6 +189,13 @@ LameBridgeResult runLameMp3Encode(
     if (!tags.year.empty()) id3tag_set_year(gfp, tags.year.c_str());
     if (!tags.genre.empty()) id3tag_set_genre(gfp, tags.genre.c_str());
     id3tag_set_comment(gfp, "Sonus Encoder");
+    if (!tags.coverArtBytes.empty() && tags.coverArtBytes.size() <= 8u * 1024u * 1024u) {
+        id3tag_set_albumart(
+            gfp,
+            reinterpret_cast<const char*>(tags.coverArtBytes.data()),
+            tags.coverArtBytes.size()
+        );
+    }
 
     if (lame_init_params(gfp) < 0) {
         lame_close(gfp);
@@ -173,11 +222,6 @@ LameBridgeResult runLameMp3Encode(
     const uint64_t totalFrames = wav.dataSize / bytesPerFrame;
 
     std::vector<int16_t> pcmInterleaved(kChunkFrames * wav.channels);
-    std::vector<int16_t> monoBuf;
-    if (wav.channels == 1) {
-        monoBuf.resize(kChunkFrames);
-    }
-    // LAME recommends mp3buf_size >= 1.25 * num_samples + 7200
     std::vector<uint8_t> mp3Buf(static_cast<size_t>(kChunkFrames * 1.25) + 16384);
 
     uint64_t framesRemaining = totalFrames;
@@ -190,6 +234,11 @@ LameBridgeResult runLameMp3Encode(
     }
 
     while (framesRemaining > 0) {
+        if (gLameCancelRequested.load()) {
+            encodeError = -99;
+            break;
+        }
+
         const size_t toRead = static_cast<size_t>(std::min<uint64_t>(kChunkFrames, framesRemaining));
         const size_t samplesRead = std::fread(
             pcmInterleaved.data(),
@@ -273,6 +322,9 @@ LameBridgeResult runLameMp3Encode(
     std::fclose(inFp);
     lame_close(gfp);
 
+    if (encodeError == -99) {
+        return { -99, "LAME MP3 encoding cancelled." };
+    }
     if (encodeError != 0) {
         log << "LAME MP3 encoding failed with code " << encodeError;
         return { encodeError, log.str() };
@@ -283,6 +335,7 @@ LameBridgeResult runLameMp3Encode(
     }
 
     log << getSonusLameVersion() << " encoded " << framesProcessed << " frames @ "
-        << clampedBitrate << " kbps CBR (" << wav.channels << "ch, " << wav.sampleRate << " Hz)";
+        << modeSummary << " (q=" << clampedAlgoQ << ", " << wav.channels << "ch, "
+        << wav.sampleRate << " Hz)";
     return { 0, log.str() };
 }

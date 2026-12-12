@@ -16,11 +16,11 @@ std::mutex gExhaleMutex;
 const std::function<void(int)>* gActiveExhaleProgress = nullptr;
 
 bool isValidPresetCode(const std::string& preset) {
-    if (preset.size() != 1) {
-        return false;
+    if (preset.size() == 1) {
+        const char c = preset[0];
+        return (c >= 'a' && c <= 'g') || (c >= '0' && c <= '9');
     }
-    const char c = preset[0];
-    return (c >= 'a' && c <= 'g') || (c >= '0' && c <= '9');
+    return preset == "10" || preset == "11" || preset == "12";
 }
 
 } // namespace
@@ -36,6 +36,8 @@ void sonus_exhale_report_progress(int percent) {
 
 ExhaleBridgeResult runExhaleEncode(
     const std::string& presetCode,
+    bool noiseFilling,
+    int indepFramePeriod,
     const std::string& inputWavPath,
     const std::string& outputMp4Path,
     const std::function<void(int)>& onProgress
@@ -91,16 +93,29 @@ ExhaleBridgeResult runExhaleEncode(
         }
     });
 
-    std::vector<char> arg0(7, '\0');
-    std::memcpy(&arg0[0], "exhale", 6);
-    std::vector<char> arg1(presetCode.begin(), presetCode.end());
-    arg1.push_back('\0');
-    std::vector<char> arg2(inputWavPath.begin(), inputWavPath.end());
-    arg2.push_back('\0');
-    std::vector<char> arg3(outputMp4Path.begin(), outputMp4Path.end());
-    arg3.push_back('\0');
+    const int clampedPeriod = (indepFramePeriod >= 1 && indepFramePeriod <= 99) ? indepFramePeriod : 0;
+    const bool useExpertArgs = (!noiseFilling) || (clampedPeriod > 0) || (presetCode.size() > 1);
 
-    char* argv[4] = { &arg0[0], &arg1[0], &arg2[0], &arg3[0] };
+    std::vector<std::string> argStrings;
+    argStrings.push_back("exhale");
+    argStrings.push_back(presetCode);
+    if (useExpertArgs) {
+        argStrings.push_back(noiseFilling ? "y" : "n");
+        argStrings.push_back(std::to_string(clampedPeriod));
+    }
+    argStrings.push_back(inputWavPath);
+    argStrings.push_back(outputMp4Path);
+
+    std::vector<std::vector<char>> argBuffers;
+    argBuffers.reserve(argStrings.size());
+    std::vector<char*> argv;
+    argv.reserve(argStrings.size());
+    for (const std::string& s : argStrings) {
+        std::vector<char> buf(s.begin(), s.end());
+        buf.push_back('\0');
+        argBuffers.push_back(std::move(buf));
+        argv.push_back(argBuffers.back().data());
+    }
 
     gActiveExhaleProgress = onProgress ? &onProgress : nullptr;
     if (onProgress) {
@@ -109,7 +124,7 @@ ExhaleBridgeResult runExhaleEncode(
 
     int exitCode = -1;
     try {
-        exitCode = exhale_cli_main(4, argv);
+        exitCode = exhale_cli_main(static_cast<int>(argv.size()), argv.data());
     } catch (const std::exception& ex) {
         std::fprintf(stderr, "\nNative exception during exhale encode: %s\n", ex.what());
         exitCode = -2;

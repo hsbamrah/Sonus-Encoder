@@ -1,6 +1,7 @@
 #include "opus_bridge.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -16,6 +17,8 @@
 #include <opus_multistream.h>
 
 namespace {
+
+std::atomic<bool> gOpusCancelRequested(false);
 
 uint16_t readLE16(const uint8_t* p) {
     return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
@@ -40,6 +43,13 @@ void pushLE32(std::vector<uint8_t>& out, uint32_t v) {
     out.push_back(static_cast<uint8_t>((v >> 24) & 0xFF));
 }
 
+void pushBE32(std::vector<uint8_t>& out, uint32_t v) {
+    out.push_back(static_cast<uint8_t>((v >> 24) & 0xFF));
+    out.push_back(static_cast<uint8_t>((v >> 16) & 0xFF));
+    out.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+    out.push_back(static_cast<uint8_t>(v & 0xFF));
+}
+
 void pushLE64(std::vector<uint8_t>& out, uint64_t v) {
     for (int i = 0; i < 8; ++i) {
         out.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFF));
@@ -48,6 +58,40 @@ void pushLE64(std::vector<uint8_t>& out, uint64_t v) {
 
 void pushStr(std::vector<uint8_t>& out, const std::string& s) {
     out.insert(out.end(), s.begin(), s.end());
+}
+
+std::string base64Encode(const uint8_t* data, size_t len) {
+    static const char kTable[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((len + 2) / 3) * 4);
+    size_t i = 0;
+    while (i + 3 <= len) {
+        const uint32_t v = (static_cast<uint32_t>(data[i]) << 16) |
+                           (static_cast<uint32_t>(data[i + 1]) << 8) |
+                           static_cast<uint32_t>(data[i + 2]);
+        out.push_back(kTable[(v >> 18) & 0x3F]);
+        out.push_back(kTable[(v >> 12) & 0x3F]);
+        out.push_back(kTable[(v >> 6) & 0x3F]);
+        out.push_back(kTable[v & 0x3F]);
+        i += 3;
+    }
+    const size_t rem = len - i;
+    if (rem == 1) {
+        const uint32_t v = static_cast<uint32_t>(data[i]) << 16;
+        out.push_back(kTable[(v >> 18) & 0x3F]);
+        out.push_back(kTable[(v >> 12) & 0x3F]);
+        out.push_back('=');
+        out.push_back('=');
+    } else if (rem == 2) {
+        const uint32_t v = (static_cast<uint32_t>(data[i]) << 16) |
+                           (static_cast<uint32_t>(data[i + 1]) << 8);
+        out.push_back(kTable[(v >> 18) & 0x3F]);
+        out.push_back(kTable[(v >> 12) & 0x3F]);
+        out.push_back(kTable[(v >> 6) & 0x3F]);
+        out.push_back('=');
+    }
+    return out;
 }
 
 uint32_t oggCrc32(const uint8_t* data, size_t len) {
@@ -76,6 +120,47 @@ public:
     OggWriter(std::ostream& out, uint32_t serial)
         : out_(out), serial_(serial), pageSeq_(0), bytesWritten_(0) {}
 
+    bool writeRawPage(
+        const std::vector<uint8_t>& lacing,
+        const uint8_t* bodyData,
+        size_t bodySize,
+        uint8_t headerType,
+        uint64_t granulePos
+    ) {
+        if (lacing.size() > 255) {
+            return false;
+        }
+
+        std::vector<uint8_t> page;
+        page.reserve(27 + lacing.size() + bodySize);
+
+        pushStr(page, "OggS");
+        page.push_back(0); // stream_structure_version
+        page.push_back(headerType);
+        pushLE64(page, granulePos);
+        pushLE32(page, serial_);
+        pushLE32(page, pageSeq_++);
+        pushLE32(page, 0); // CRC placeholder at offset 22
+        page.push_back(static_cast<uint8_t>(lacing.size()));
+        page.insert(page.end(), lacing.begin(), lacing.end());
+        if (bodySize > 0 && bodyData != nullptr) {
+            page.insert(page.end(), bodyData, bodyData + bodySize);
+        }
+
+        const uint32_t crc = oggCrc32(&page[0], page.size());
+        page[22] = static_cast<uint8_t>(crc & 0xFF);
+        page[23] = static_cast<uint8_t>((crc >> 8) & 0xFF);
+        page[24] = static_cast<uint8_t>((crc >> 16) & 0xFF);
+        page[25] = static_cast<uint8_t>((crc >> 24) & 0xFF);
+
+        out_.write(reinterpret_cast<const char*>(&page[0]), static_cast<std::streamsize>(page.size()));
+        if (!out_.good()) {
+            return false;
+        }
+        bytesWritten_ += page.size();
+        return true;
+    }
+
     bool writePage(
         const std::vector<std::vector<uint8_t>>& packets,
         uint8_t headerType,
@@ -95,35 +180,54 @@ public:
             body.insert(body.end(), pkt.begin(), pkt.end());
         }
 
-        if (lacing.size() > 255) {
-            return false;
+        return writeRawPage(lacing, body.empty() ? nullptr : &body[0], body.size(), headerType, granulePos);
+    }
+
+    // Writes a single potentially large packet (e.g., OpusTags with embedded cover art)
+    // across one or more Ogg pages with proper RFC 3533 continuation flags and granule positions.
+    bool writeLargePacket(
+        const std::vector<uint8_t>& pkt,
+        uint8_t firstPageFlags,
+        uint64_t finalGranule
+    ) {
+        std::vector<uint8_t> allLacing;
+        size_t rem = pkt.size();
+        while (rem >= 255) {
+            allLacing.push_back(255);
+            rem -= 255;
         }
+        allLacing.push_back(static_cast<uint8_t>(rem));
 
-        std::vector<uint8_t> page;
-        page.reserve(27 + lacing.size() + body.size());
+        size_t lacingIdx = 0;
+        size_t byteOffset = 0;
+        bool isFirstPage = true;
 
-        pushStr(page, "OggS");
-        page.push_back(0); // stream_structure_version
-        page.push_back(headerType);
-        pushLE64(page, granulePos);
-        pushLE32(page, serial_);
-        pushLE32(page, pageSeq_++);
-        pushLE32(page, 0); // CRC placeholder at offset 22
-        page.push_back(static_cast<uint8_t>(lacing.size()));
-        page.insert(page.end(), lacing.begin(), lacing.end());
-        page.insert(page.end(), body.begin(), body.end());
+        while (lacingIdx < allLacing.size()) {
+            const size_t segCount = std::min<size_t>(255, allLacing.size() - lacingIdx);
+            const bool isLastPage = (lacingIdx + segCount >= allLacing.size());
 
-        const uint32_t crc = oggCrc32(&page[0], page.size());
-        page[22] = static_cast<uint8_t>(crc & 0xFF);
-        page[23] = static_cast<uint8_t>((crc >> 8) & 0xFF);
-        page[24] = static_cast<uint8_t>((crc >> 16) & 0xFF);
-        page[25] = static_cast<uint8_t>((crc >> 24) & 0xFF);
+            std::vector<uint8_t> pageLacing(
+                allLacing.begin() + static_cast<std::ptrdiff_t>(lacingIdx),
+                allLacing.begin() + static_cast<std::ptrdiff_t>(lacingIdx + segCount)
+            );
 
-        out_.write(reinterpret_cast<const char*>(&page[0]), static_cast<std::streamsize>(page.size()));
-        if (!out_.good()) {
-            return false;
+            size_t chunkBytes = 0;
+            for (size_t s = 0; s < segCount; ++s) {
+                chunkBytes += pageLacing[s];
+            }
+
+            const uint8_t flags = isFirstPage ? firstPageFlags : static_cast<uint8_t>(0x01);
+            const uint64_t granule = isLastPage ? finalGranule : 0xFFFFFFFFFFFFFFFFULL;
+
+            const uint8_t* ptr = (chunkBytes > 0) ? (&pkt[0] + byteOffset) : nullptr;
+            if (!writeRawPage(pageLacing, ptr, chunkBytes, flags, granule)) {
+                return false;
+            }
+
+            lacingIdx += segCount;
+            byteOffset += chunkBytes;
+            isFirstPage = false;
         }
-        bytesWritten_ += page.size();
         return true;
     }
 
@@ -275,19 +379,82 @@ std::vector<uint8_t> buildOpusHead(
     return head;
 }
 
-std::vector<uint8_t> buildOpusTags(const std::string& vendor) {
+std::vector<uint8_t> buildOpusTags(const std::string& vendor, const OpusVorbisTags& meta) {
+    std::vector<std::string> comments;
+    comments.push_back("ENCODER=Sonus Encoder");
+    if (!meta.title.empty()) comments.push_back("TITLE=" + meta.title);
+    if (!meta.artist.empty()) comments.push_back("ARTIST=" + meta.artist);
+    if (!meta.album.empty()) comments.push_back("ALBUM=" + meta.album);
+    if (!meta.year.empty()) comments.push_back("DATE=" + meta.year);
+    if (!meta.genre.empty()) comments.push_back("GENRE=" + meta.genre);
+
+    // Embed FLAC METADATA_BLOCK_PICTURE (RFC 7845 / Xiph VorbisComment cover art standard)
+    if (!meta.coverArtBytes.empty() && meta.coverArtBytes.size() <= 8u * 1024u * 1024u) {
+        std::string mime = "image/jpeg";
+        if (meta.coverArtBytes.size() >= 8 &&
+            meta.coverArtBytes[0] == 0x89 && meta.coverArtBytes[1] == 0x50 &&
+            meta.coverArtBytes[2] == 0x4E && meta.coverArtBytes[3] == 0x47) {
+            mime = "image/png";
+        }
+        std::vector<uint8_t> picBlock;
+        picBlock.reserve(32 + mime.size() + meta.coverArtBytes.size());
+        pushBE32(picBlock, 3U); // Picture type 3: Cover (front)
+        pushBE32(picBlock, static_cast<uint32_t>(mime.size()));
+        pushStr(picBlock, mime);
+        pushBE32(picBlock, 0U); // Description length
+        pushBE32(picBlock, 0U); // Width
+        pushBE32(picBlock, 0U); // Height
+        pushBE32(picBlock, 0U); // Color depth
+        pushBE32(picBlock, 0U); // Indexed colors
+        pushBE32(picBlock, static_cast<uint32_t>(meta.coverArtBytes.size()));
+        picBlock.insert(picBlock.end(), meta.coverArtBytes.begin(), meta.coverArtBytes.end());
+
+        comments.push_back("METADATA_BLOCK_PICTURE=" + base64Encode(picBlock.data(), picBlock.size()));
+    }
+
     std::vector<uint8_t> tags;
     pushStr(tags, "OpusTags");
     pushLE32(tags, static_cast<uint32_t>(vendor.size()));
     pushStr(tags, vendor);
-    const std::string comment = "ENCODER=Sonus USAC";
-    pushLE32(tags, 1U); // 1 user comment
-    pushLE32(tags, static_cast<uint32_t>(comment.size()));
-    pushStr(tags, comment);
+    pushLE32(tags, static_cast<uint32_t>(comments.size()));
+    for (const std::string& c : comments) {
+        pushLE32(tags, static_cast<uint32_t>(c.size()));
+        pushStr(tags, c);
+    }
     return tags;
 }
 
+int sanitizeFrameDurationTenthsMs(int tenthsMs, int application) {
+    int chosen = 200;
+    switch (tenthsMs) {
+        case 25:
+        case 50:
+        case 100:
+        case 200:
+        case 400:
+        case 600:
+            chosen = tenthsMs;
+            break;
+        default:
+            chosen = 200;
+            break;
+    }
+    // OPUS_APPLICATION_RESTRICTED_LOWDELAY only supports <= 20 ms frames
+    if (application == 2 && chosen > 200) {
+        chosen = 200;
+    }
+    return chosen;
+}
+
 } // namespace
+
+void requestOpusCancel() {
+    gOpusCancelRequested.store(true);
+}
+
+void clearOpusCancel() {
+    gOpusCancelRequested.store(false);
+}
 
 std::string getSonusOpusVersion() {
     const char* ver = opus_get_version_string();
@@ -298,8 +465,12 @@ OpusBridgeResult runOpusEncode(
     int bitrateKbps,
     const std::string& inputWavPath,
     const std::string& outputOpusPath,
+    const OpusEncodeOptions& options,
+    const OpusVorbisTags& tags,
     const std::function<void(int)>& onProgress
 ) {
+    clearOpusCancel();
+
     OpusBridgeResult result;
     result.exitCode = -1;
 
@@ -340,8 +511,16 @@ OpusBridgeResult runOpusEncode(
 
     const int channels = static_cast<int>(wav.channels);
     const opus_int32 sampleRate = static_cast<opus_int32>(wav.sampleRate);
-    const int frameSize = static_cast<int>(sampleRate / 50); // 20 ms frame (960 @ 48kHz, 480 @ 24kHz)
+    const int frameDurationTenths = sanitizeFrameDurationTenthsMs(options.frameDurationTenthsMs, options.application);
+    const int frameSize = static_cast<int>((static_cast<int64_t>(sampleRate) * frameDurationTenths) / 10000);
     const uint64_t granuleScale = 48000ULL / static_cast<uint64_t>(sampleRate);
+
+    int opusApp = OPUS_APPLICATION_AUDIO;
+    if (options.application == 1) {
+        opusApp = OPUS_APPLICATION_VOIP;
+    } else if (options.application == 2) {
+        opusApp = OPUS_APPLICATION_RESTRICTED_LOWDELAY;
+    }
 
     int streams = 1;
     int coupledStreams = (channels == 2) ? 1 : 0;
@@ -360,7 +539,7 @@ OpusBridgeResult runOpusEncode(
         streams,
         coupledStreams,
         mapping,
-        OPUS_APPLICATION_AUDIO,
+        opusApp,
         &opusErr
     );
     if (!encoder || opusErr != OPUS_OK) {
@@ -370,10 +549,53 @@ OpusBridgeResult runOpusEncode(
 
     const opus_int32 targetBps = static_cast<opus_int32>(bitrateKbps) * 1000;
     opus_multistream_encoder_ctl(encoder, OPUS_SET_BITRATE(targetBps));
-    opus_multistream_encoder_ctl(encoder, OPUS_SET_VBR(1));
-    opus_multistream_encoder_ctl(encoder, OPUS_SET_VBR_CONSTRAINT(0));
-    opus_multistream_encoder_ctl(encoder, OPUS_SET_COMPLEXITY(10));
-    opus_multistream_encoder_ctl(encoder, OPUS_SET_SIGNAL(OPUS_AUTO));
+
+    const char* rateModeLabel = "VBR";
+    if (options.rateMode == 1) {
+        opus_multistream_encoder_ctl(encoder, OPUS_SET_VBR(1));
+        opus_multistream_encoder_ctl(encoder, OPUS_SET_VBR_CONSTRAINT(1));
+        rateModeLabel = "CVBR";
+    } else if (options.rateMode == 2) {
+        opus_multistream_encoder_ctl(encoder, OPUS_SET_VBR(0));
+        opus_multistream_encoder_ctl(encoder, OPUS_SET_VBR_CONSTRAINT(0));
+        rateModeLabel = "CBR";
+    } else {
+        opus_multistream_encoder_ctl(encoder, OPUS_SET_VBR(1));
+        opus_multistream_encoder_ctl(encoder, OPUS_SET_VBR_CONSTRAINT(0));
+    }
+
+    const int clampedComplexity = std::max(0, std::min(10, options.complexity));
+    opus_multistream_encoder_ctl(encoder, OPUS_SET_COMPLEXITY(clampedComplexity));
+
+    opus_int32 signalCtl = OPUS_AUTO;
+    if (options.signalHint == 1) {
+        signalCtl = OPUS_SIGNAL_MUSIC;
+    } else if (options.signalHint == 2) {
+        signalCtl = OPUS_SIGNAL_VOICE;
+    }
+    opus_multistream_encoder_ctl(encoder, OPUS_SET_SIGNAL(signalCtl));
+
+    switch (options.maxBandwidth) {
+        case 1:
+            opus_multistream_encoder_ctl(encoder, OPUS_SET_MAX_BANDWIDTH(OPUS_BANDWIDTH_FULLBAND));
+            break;
+        case 2:
+            opus_multistream_encoder_ctl(encoder, OPUS_SET_MAX_BANDWIDTH(OPUS_BANDWIDTH_SUPERWIDEBAND));
+            break;
+        case 3:
+            opus_multistream_encoder_ctl(encoder, OPUS_SET_MAX_BANDWIDTH(OPUS_BANDWIDTH_WIDEBAND));
+            break;
+        case 4:
+            opus_multistream_encoder_ctl(encoder, OPUS_SET_MAX_BANDWIDTH(OPUS_BANDWIDTH_MEDIUMBAND));
+            break;
+        case 5:
+            opus_multistream_encoder_ctl(encoder, OPUS_SET_MAX_BANDWIDTH(OPUS_BANDWIDTH_NARROWBAND));
+            break;
+        default:
+            break; // Auto
+    }
+
+    opus_multistream_encoder_ctl(encoder, OPUS_SET_DTX(options.dtxEnabled ? 1 : 0));
 
     opus_int32 lookaheadSamples = 0;
     opus_multistream_encoder_ctl(encoder, OPUS_GET_LOOKAHEAD(&lookaheadSamples));
@@ -395,10 +617,10 @@ OpusBridgeResult runOpusEncode(
         }
     }
 
-    // Page 1: OpusTags
+    // Page 1(+): OpusTags (supports multi-page continuation for embedded cover art)
     {
-        std::vector<std::vector<uint8_t>> p1(1, buildOpusTags(vendorStr));
-        if (!ogg.writePage(p1, 0x00, 0)) {
+        const std::vector<uint8_t> tagsPacket = buildOpusTags(vendorStr, tags);
+        if (!ogg.writeLargePacket(tagsPacket, 0x00, 0)) {
             opus_multistream_encoder_destroy(encoder);
             result.log = "Failed to write Ogg OpusTags page.";
             return result;
@@ -411,11 +633,12 @@ OpusBridgeResult runOpusEncode(
     std::vector<opus_int16> pcmFrame(static_cast<size_t>(frameSize) * static_cast<size_t>(channels));
     std::vector<uint8_t> packetBuf(4096 * static_cast<size_t>(streams));
 
+    const size_t maxPacketsPerPage = std::max<size_t>(16, std::min<size_t>(100, static_cast<size_t>(10000 / frameDurationTenths)));
     std::vector<std::vector<uint8_t>> pendingPackets;
-    pendingPackets.reserve(50);
+    pendingPackets.reserve(maxPacketsPerPage);
     size_t pendingSegments = 0;
 
-    uint64_t totalInputSamples = 0; // per-channel samples read at wav.sampleRate
+    uint64_t totalInputSamples = 0;
     uint64_t encodedGranule48k = 0;
     uint64_t totalAudioPacketBytes = 0;
     double sumSquares = 0.0;
@@ -457,7 +680,7 @@ OpusBridgeResult runOpusEncode(
         const size_t pktSegments = (pktLen / 255U) + 1U;
 
         if (!pendingPackets.empty() &&
-            (pendingPackets.size() >= 50 || pendingSegments + pktSegments > 255)) {
+            (pendingPackets.size() >= maxPacketsPerPage || pendingSegments + pktSegments > 255)) {
             if (!flushPending(false, 0)) {
                 result.log = "Failed to write Ogg Opus audio page.";
                 return false;
@@ -480,6 +703,13 @@ OpusBridgeResult runOpusEncode(
 
     bool reachedEof = false;
     while (!reachedEof && remainingDataBytes > 0) {
+        if (gOpusCancelRequested.load()) {
+            opus_multistream_encoder_destroy(encoder);
+            result.exitCode = -99;
+            result.log = "Opus encoding cancelled.";
+            return result;
+        }
+
         const size_t wantBytes = static_cast<size_t>(
             std::min<uint64_t>(pcmFrameBytes, remainingDataBytes)
         );
@@ -507,7 +737,6 @@ OpusBridgeResult runOpusEncode(
             const size_t dstOff = f * static_cast<size_t>(channels);
 
             if (channels == 6) {
-                // Convert WAV SMPTE 5.1 [FL, FR, FC, LFE, BL, BR] -> Vorbis 5.1 [FL, FC, FR, BL, BR, LFE]
                 opus_int16 smpte[6];
                 for (int c = 0; c < 6; ++c) {
                     const uint16_t u = readLE16(&rawBuf[byteOff + static_cast<size_t>(c) * 2U]);
@@ -563,7 +792,6 @@ OpusBridgeResult runOpusEncode(
         return result;
     }
 
-    // Flush encoder lookahead samples with zero-padded trailing frame(s) and set exact RFC 7845 EOS granule
     const uint64_t finalGranule48k = static_cast<uint64_t>(preSkip48k) + totalInputSamples * granuleScale;
     std::fill(pcmFrame.begin(), pcmFrame.end(), 0);
     while (encodedGranule48k + static_cast<uint64_t>(frameSize) * granuleScale < finalGranule48k) {
@@ -595,7 +823,10 @@ OpusBridgeResult runOpusEncode(
     logStream << std::fixed << std::setprecision(2);
     logStream << "Encoder: " << vendorStr << " (RFC 6716 / RFC 7845 Ogg Opus)\n";
     logStream << "Encoding " << (wav.sampleRate / 1000) << "-kHz " << channels
-              << "-channel 16-bit WAVE to Opus VBR at " << bitrateKbps << " kbit/s\n";
+              << "-channel 16-bit WAVE to Opus " << rateModeLabel << " at " << bitrateKbps
+              << " kbit/s (complexity " << clampedComplexity << ", "
+              << (static_cast<double>(frameDurationTenths) / 10.0) << " ms"
+              << (options.dtxEnabled ? ", DTX" : "") << ")\n";
     logStream << "Done, actual average " << actualAvgKbps << " kbit/s (pre-skip "
               << preSkip48k << " samples)\n";
     logStream << "Input statistics:  File loudness " << rmsDbfs

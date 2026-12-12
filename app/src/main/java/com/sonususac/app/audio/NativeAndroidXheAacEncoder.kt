@@ -9,6 +9,7 @@ import android.os.Build
 import java.io.BufferedInputStream
 import java.io.File
 import java.io.FileInputStream
+import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Locale
@@ -217,6 +218,8 @@ object NativeAndroidXheAacEncoder {
         inputWavFile: File,
         outputMp4File: File,
         bitrateKbps: Int,
+        bitrateMode: Int = 0,
+        preserveLoudnessMeta: Boolean = false,
         onProgressPercent: (Int) -> Unit
     ): AndroidEncodeResult {
         val capability = probeDeviceSupport()
@@ -249,18 +252,35 @@ object NativeAndroidXheAacEncoder {
                     capability.maxBitrateKbps ?: EncodingCatalog.ANDROID_XHE_MAX_KBPS
                 )
 
-                val mediaFormat = MediaFormat.createAudioFormat(
-                    MediaFormat.MIMETYPE_AUDIO_AAC,
-                    wav.sampleRate,
-                    wav.channels
-                ).apply {
-                    setInteger(MediaFormat.KEY_BIT_RATE, clampedKbps * 1000)
-                    setInteger(MediaFormat.KEY_AAC_PROFILE, AAC_OBJECT_XHE_PROFILE)
-                    setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, max(16384, wav.channels * 4096))
-                }
+                fun buildMediaFormat(includeBitrateMode: Boolean): MediaFormat =
+                    MediaFormat.createAudioFormat(
+                        MediaFormat.MIMETYPE_AUDIO_AAC,
+                        wav.sampleRate,
+                        wav.channels
+                    ).apply {
+                        setInteger(MediaFormat.KEY_BIT_RATE, clampedKbps * 1000)
+                        setInteger(MediaFormat.KEY_AAC_PROFILE, AAC_OBJECT_XHE_PROFILE)
+                        setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, max(16384, wav.channels * 4096))
+                        if (includeBitrateMode && bitrateMode != 0) {
+                            val modeConst = when (bitrateMode) {
+                                1 -> MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
+                                2 -> MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
+                                3 -> MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CQ
+                                else -> null
+                            }
+                            if (modeConst != null) {
+                                setInteger(MediaFormat.KEY_BITRATE_MODE, modeConst)
+                            }
+                        }
+                    }
 
                 codec = MediaCodec.createByCodecName(capability.codecName)
-                codec!!.configure(mediaFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                try {
+                    codec!!.configure(buildMediaFormat(includeBitrateMode = bitrateMode != 0), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                } catch (_: Throwable) {
+                    codec!!.reset()
+                    codec!!.configure(buildMediaFormat(includeBitrateMode = false), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                }
                 codec!!.start()
 
                 muxer = MediaMuxer(
@@ -281,6 +301,9 @@ object NativeAndroidXheAacEncoder {
                 val staging = ByteArray(16384)
 
                 while (!outputDone) {
+                    if (Thread.currentThread().isInterrupted) {
+                        throw InterruptedException("Android xHE-AAC encoding cancelled.")
+                    }
                     if (!inputDone) {
                         val inIdx = codec!!.dequeueInputBuffer(10_000)
                         if (inIdx >= 0) {
@@ -387,6 +410,12 @@ object NativeAndroidXheAacEncoder {
                 muxer!!.release()
                 muxer = null
 
+                // Neutralize any MPEG-D loudness (ludt) box by default so Android & third-party players
+                // reproduce Android MediaCodec xHE-AAC at exact 0 dB unity volume matching original.
+                if (!preserveLoudnessMeta) {
+                    neutralizeLoudnessBoxesInPlace(outputMp4File)
+                }
+
                 onProgressPercent(100)
 
                 val durationSec = totalFramesFed.toDouble() / wav.sampleRate.toDouble()
@@ -444,6 +473,62 @@ object NativeAndroidXheAacEncoder {
                 } catch (_: Exception) {
                 }
             }
+        }
+    }
+
+    /**
+     * Replaces any ISO BMFF `ludt` (MPEG-D loudness) box 4CC inside `moov` / top-level with `free`
+     * in place (preserving exact byte offsets / `stco` chunk tables) so external players and Android
+     * MediaCodec decoders play back xHE-AAC at original unity volume.
+     */
+    private fun neutralizeLoudnessBoxesInPlace(mp4File: File) {
+        if (!mp4File.exists() || mp4File.length() < 16L) return
+        val containers = setOf("moov", "trak", "mdia", "minf", "stbl", "udta")
+        try {
+            RandomAccessFile(mp4File, "rw").use { raf ->
+                val totalLen = raf.length()
+                val hdr = ByteArray(16)
+
+                fun scanRange(start: Long, end: Long, depth: Int) {
+                    if (depth > 8) return
+                    var pos = start
+                    var guard = 0
+                    while (pos + 8L <= end && guard < 256) {
+                        guard++
+                        raf.seek(pos)
+                        val r = raf.read(hdr, 0, minOf(16L, end - pos).toInt())
+                        if (r < 8) break
+                        val rawSize = (((hdr[0].toLong() and 0xFFL) shl 24) or
+                            ((hdr[1].toLong() and 0xFFL) shl 16) or
+                            ((hdr[2].toLong() and 0xFFL) shl 8) or
+                            (hdr[3].toLong() and 0xFFL))
+                        val type = String(hdr, 4, 4, Charsets.ISO_8859_1)
+                        var headerSize = 8L
+                        val boxSize = when {
+                            rawSize == 0L -> end - pos
+                            rawSize == 1L && r >= 16 -> {
+                                headerSize = 16L
+                                ByteBuffer.wrap(hdr, 8, 8).order(ByteOrder.BIG_ENDIAN).long
+                            }
+                            else -> rawSize
+                        }
+                        if (boxSize < headerSize) break
+                        val boxEnd = minOf(pos + boxSize, end)
+                        if (boxEnd <= pos) break
+
+                        if (type == "ludt" || type == "tlou" || type == "alou") {
+                            raf.seek(pos + 4L)
+                            raf.write(byteArrayOf('f'.code.toByte(), 'r'.code.toByte(), 'e'.code.toByte(), 'e'.code.toByte()))
+                        } else if (type in containers) {
+                            scanRange(pos + headerSize, boxEnd, depth + 1)
+                        }
+                        pos = boxEnd
+                    }
+                }
+
+                scanRange(0L, totalLen, 0)
+            }
+        } catch (_: Exception) {
         }
     }
 }

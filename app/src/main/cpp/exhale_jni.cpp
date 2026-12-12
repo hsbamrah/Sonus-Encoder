@@ -1,6 +1,7 @@
 #include <functional>
 #include <jni.h>
 #include <string>
+#include <vector>
 
 #include "exhale_bridge.h"
 #include "lame_bridge.h"
@@ -19,6 +20,24 @@ std::string jstringToStdString(JNIEnv* env, jstring jstr) {
     }
     std::string out(utf);
     env->ReleaseStringUTFChars(jstr, utf);
+    return out;
+}
+
+std::vector<uint8_t> jbyteArrayToVector(JNIEnv* env, jbyteArray arr) {
+    std::vector<uint8_t> out;
+    if (arr == nullptr) {
+        return out;
+    }
+    const jsize len = env->GetArrayLength(arr);
+    if (len <= 0) {
+        return out;
+    }
+    jbyte* ptr = env->GetByteArrayElements(arr, nullptr);
+    if (ptr == nullptr) {
+        return out;
+    }
+    out.assign(reinterpret_cast<const uint8_t*>(ptr), reinterpret_cast<const uint8_t*>(ptr) + len);
+    env->ReleaseByteArrayElements(arr, ptr, JNI_ABORT);
     return out;
 }
 
@@ -61,11 +80,22 @@ std::function<void(int)> makeJniProgressCallback(JNIEnv* env, jobject jListener)
 
 } // namespace
 
+extern "C" JNIEXPORT void JNICALL
+Java_com_sonususac_app_nativebridge_SonusNativeEncoder_nativeRequestCancel(
+    JNIEnv* /* env */,
+    jobject /* thiz */
+) {
+    requestOpusCancel();
+    requestLameCancel();
+}
+
 extern "C" JNIEXPORT jobject JNICALL
 Java_com_sonususac_app_nativebridge_SonusNativeEncoder_nativeEncodeWav(
     JNIEnv* env,
     jobject /* thiz */,
     jstring jPresetCode,
+    jboolean jNoiseFilling,
+    jint jIndepFramePeriod,
     jstring jInputWavPath,
     jstring jOutputMp4Path,
     jobject jProgressListener
@@ -77,6 +107,8 @@ Java_com_sonususac_app_nativebridge_SonusNativeEncoder_nativeEncodeWav(
 
     const ExhaleBridgeResult result = runExhaleEncode(
         presetCode,
+        jNoiseFilling == JNI_TRUE,
+        static_cast<int>(jIndepFramePeriod),
         inputWavPath,
         outputMp4Path,
         progressCb
@@ -91,16 +123,49 @@ Java_com_sonususac_app_nativebridge_SonusNativeEncoder_nativeEncodeOpusWav(
     jint jBitrateKbps,
     jstring jInputWavPath,
     jstring jOutputOpusPath,
+    jint jRateMode,
+    jint jApplication,
+    jint jSignalHint,
+    jint jComplexity,
+    jint jFrameDurationTenthsMs,
+    jint jMaxBandwidth,
+    jboolean jDtxEnabled,
+    jstring jTitle,
+    jstring jArtist,
+    jstring jAlbum,
+    jstring jYear,
+    jstring jGenre,
+    jbyteArray jCoverArtBytes,
     jobject jProgressListener
 ) {
     const std::string inputWavPath = jstringToStdString(env, jInputWavPath);
     const std::string outputOpusPath = jstringToStdString(env, jOutputOpusPath);
+
+    OpusEncodeOptions opts;
+    opts.rateMode = static_cast<int>(jRateMode);
+    opts.application = static_cast<int>(jApplication);
+    opts.signalHint = static_cast<int>(jSignalHint);
+    opts.complexity = static_cast<int>(jComplexity);
+    opts.frameDurationTenthsMs = static_cast<int>(jFrameDurationTenthsMs);
+    opts.maxBandwidth = static_cast<int>(jMaxBandwidth);
+    opts.dtxEnabled = (jDtxEnabled == JNI_TRUE);
+
+    OpusVorbisTags tags;
+    tags.title = jstringToStdString(env, jTitle);
+    tags.artist = jstringToStdString(env, jArtist);
+    tags.album = jstringToStdString(env, jAlbum);
+    tags.year = jstringToStdString(env, jYear);
+    tags.genre = jstringToStdString(env, jGenre);
+    tags.coverArtBytes = jbyteArrayToVector(env, jCoverArtBytes);
+
     const std::function<void(int)> progressCb = makeJniProgressCallback(env, jProgressListener);
 
     const OpusBridgeResult result = runOpusEncode(
         static_cast<int>(jBitrateKbps),
         inputWavPath,
         outputOpusPath,
+        opts,
+        tags,
         progressCb
     );
     return makeNativeResult(env, result.exitCode, result.log);
@@ -113,27 +178,44 @@ Java_com_sonususac_app_nativebridge_SonusNativeEncoder_nativeEncodeMp3Wav(
     jint jBitrateKbps,
     jstring jInputWavPath,
     jstring jOutputMp3Path,
+    jint jRateMode,
+    jint jVbrQuality,
+    jint jStereoMode,
+    jint jAlgorithmQuality,
+    jint jLowpassHz,
     jstring jTitle,
     jstring jArtist,
     jstring jAlbum,
     jstring jYear,
     jstring jGenre,
+    jbyteArray jCoverArtBytes,
     jobject jProgressListener
 ) {
     const std::string inputWavPath = jstringToStdString(env, jInputWavPath);
     const std::string outputMp3Path = jstringToStdString(env, jOutputMp3Path);
+
+    LameEncodeOptions opts;
+    opts.rateMode = static_cast<int>(jRateMode);
+    opts.vbrQuality = static_cast<int>(jVbrQuality);
+    opts.stereoMode = static_cast<int>(jStereoMode);
+    opts.algorithmQuality = static_cast<int>(jAlgorithmQuality);
+    opts.lowpassHz = static_cast<int>(jLowpassHz);
+
     LameId3Tags tags;
     tags.title = jstringToStdString(env, jTitle);
     tags.artist = jstringToStdString(env, jArtist);
     tags.album = jstringToStdString(env, jAlbum);
     tags.year = jstringToStdString(env, jYear);
     tags.genre = jstringToStdString(env, jGenre);
+    tags.coverArtBytes = jbyteArrayToVector(env, jCoverArtBytes);
+
     const std::function<void(int)> progressCb = makeJniProgressCallback(env, jProgressListener);
 
     const LameBridgeResult result = runLameMp3Encode(
         static_cast<int>(jBitrateKbps),
         inputWavPath,
         outputMp3Path,
+        opts,
         tags,
         progressCb
     );

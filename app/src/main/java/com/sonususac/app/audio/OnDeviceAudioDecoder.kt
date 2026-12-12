@@ -986,12 +986,13 @@ object OnDeviceAudioDecoder {
                     val l = ((inBuf[s + 1].toInt() shl 8) or (inBuf[s].toInt() and 0xFF)).toShort().toInt()
                     val r = ((inBuf[s + 3].toInt() shl 8) or (inBuf[s + 2].toInt() and 0xFF)).toShort().toInt()
                     val c = ((inBuf[s + 5].toInt() shl 8) or (inBuf[s + 4].toInt() and 0xFF)).toShort().toInt()
+                    val lfe = ((inBuf[s + 7].toInt() shl 8) or (inBuf[s + 6].toInt() and 0xFF)).toShort().toInt()
                     val ls = ((inBuf[s + 9].toInt() shl 8) or (inBuf[s + 8].toInt() and 0xFF)).toShort().toInt()
                     val rs = ((inBuf[s + 11].toInt() shl 8) or (inBuf[s + 10].toInt() and 0xFF)).toShort().toInt()
                     s += 12
-                    // Fixed-point 0.65 * (L + 0.707*C + 0.707*Ls) -> (666*L + 471*C + 471*Ls) >> 10
-                    val ol = ((666 * l + 471 * c + 471 * ls) shr 10).coerceIn(-32768, 32767)
-                    val or = ((666 * r + 471 * c + 471 * rs) shr 10).coerceIn(-32768, 32767)
+                    // Match playback ITU-R BS.775 matrix: 0.48*L + 0.34*C + 0.16*LFE + 0.34*Ls
+                    val ol = ((492 * l + 348 * c + 164 * lfe + 348 * ls) shr 10).coerceIn(-32768, 32767)
+                    val or = ((492 * r + 348 * c + 164 * lfe + 348 * rs) shr 10).coerceIn(-32768, 32767)
                     outBuf[d++] = (ol and 0xFF).toByte()
                     outBuf[d++] = ((ol shr 8) and 0xFF).toByte()
                     outBuf[d++] = (or and 0xFF).toByte()
@@ -1163,61 +1164,64 @@ object OnDeviceAudioDecoder {
                         3 -> {
                             val l = input[sBase]
                             val r = input[sBase + 1]
-                            val c = input[sBase + 2] * 0.7071f
-                            output[dBase] = ((l + c) * 0.72f).coerceIn(-1f, 1f)
-                            output[dBase + 1] = ((r + c) * 0.72f).coerceIn(-1f, 1f)
+                            val c = input[sBase + 2]
+                            output[dBase] = (0.60f * l + 0.42f * c).coerceIn(-1f, 1f)
+                            output[dBase + 1] = (0.60f * r + 0.42f * c).coerceIn(-1f, 1f)
                         }
 
                         4 -> {
                             val l = input[sBase]
                             val r = input[sBase + 1]
-                            val bl = input[sBase + 2] * 0.7071f
-                            val br = input[sBase + 3] * 0.7071f
-                            output[dBase] = ((l + bl) * 0.72f).coerceIn(-1f, 1f)
-                            output[dBase + 1] = ((r + br) * 0.72f).coerceIn(-1f, 1f)
+                            val bl = input[sBase + 2]
+                            val br = input[sBase + 3]
+                            output[dBase] = (0.60f * l + 0.42f * bl).coerceIn(-1f, 1f)
+                            output[dBase + 1] = (0.60f * r + 0.42f * br).coerceIn(-1f, 1f)
                         }
 
                         5 -> {
                             val l = input[sBase]
                             val r = input[sBase + 1]
-                            val c = input[sBase + 2] * 0.7071f
-                            val bl = input[sBase + 3] * 0.7071f
-                            val br = input[sBase + 4] * 0.7071f
-                            output[dBase] = ((l + c + bl) * 0.65f).coerceIn(-1f, 1f)
-                            output[dBase + 1] = ((r + c + br) * 0.65f).coerceIn(-1f, 1f)
+                            val c = input[sBase + 2]
+                            val bl = input[sBase + 3]
+                            val br = input[sBase + 4]
+                            output[dBase] = (0.50f * l + 0.35f * c + 0.35f * bl).coerceIn(-1f, 1f)
+                            output[dBase + 1] = (0.50f * r + 0.35f * c + 0.35f * br).coerceIn(-1f, 1f)
                         }
 
                         6 -> {
                             val l = input[sBase]
                             val r = input[sBase + 1]
-                            val c = input[sBase + 2] * 0.7071f
-                            val ls = input[sBase + 4] * 0.7071f
-                            val rs = input[sBase + 5] * 0.7071f
-                            output[dBase] = ((l + c + ls) * 0.65f).coerceIn(-1f, 1f)
-                            output[dBase + 1] = ((r + c + rs) * 0.65f).coerceIn(-1f, 1f)
+                            val c = input[sBase + 2]
+                            val lfe = input[sBase + 3]
+                            val ls = input[sBase + 4]
+                            val rs = input[sBase + 5]
+                            output[dBase] = (0.48f * l + 0.34f * c + 0.16f * lfe + 0.34f * ls).coerceIn(-1f, 1f)
+                            output[dBase + 1] = (0.48f * r + 0.34f * c + 0.16f * lfe + 0.34f * rs).coerceIn(-1f, 1f)
                         }
 
                         7 -> {
                             val l = input[sBase]
                             val r = input[sBase + 1]
-                            val c = input[sBase + 2] * 0.7071f
-                            val bc = input[sBase + 4] * 0.5f
-                            val sl = input[sBase + 5] * 0.7071f
-                            val sr = input[sBase + 6] * 0.7071f
-                            output[dBase] = ((l + c + sl + bc) * 0.6f).coerceIn(-1f, 1f)
-                            output[dBase + 1] = ((r + c + sr + bc) * 0.6f).coerceIn(-1f, 1f)
+                            val c = input[sBase + 2]
+                            val lfe = input[sBase + 3]
+                            val bc = input[sBase + 4]
+                            val sl = input[sBase + 5]
+                            val sr = input[sBase + 6]
+                            output[dBase] = (0.45f * l + 0.32f * c + 0.15f * lfe + 0.24f * bc + 0.32f * sl).coerceIn(-1f, 1f)
+                            output[dBase + 1] = (0.45f * r + 0.32f * c + 0.15f * lfe + 0.24f * bc + 0.32f * sr).coerceIn(-1f, 1f)
                         }
 
                         else -> {
                             val l = input[sBase]
                             val r = input[sBase + 1]
-                            val c = input[sBase + 2] * 0.7071f
-                            val bl = input[sBase + 4] * 0.5f
-                            val br = input[sBase + 5] * 0.5f
-                            val sl = input[sBase + 6] * 0.5f
-                            val sr = input[sBase + 7] * 0.5f
-                            output[dBase] = ((l + c + bl + sl) * 0.6f).coerceIn(-1f, 1f)
-                            output[dBase + 1] = ((r + c + br + sr) * 0.6f).coerceIn(-1f, 1f)
+                            val c = input[sBase + 2]
+                            val lfe = input[sBase + 3]
+                            val bl = input[sBase + 4]
+                            val br = input[sBase + 5]
+                            val sl = input[sBase + 6]
+                            val sr = input[sBase + 7]
+                            output[dBase] = (0.42f * l + 0.30f * c + 0.14f * lfe + 0.30f * bl + 0.30f * sl).coerceIn(-1f, 1f)
+                            output[dBase + 1] = (0.42f * r + 0.30f * c + 0.14f * lfe + 0.30f * br + 0.30f * sr).coerceIn(-1f, 1f)
                         }
                     }
                 }

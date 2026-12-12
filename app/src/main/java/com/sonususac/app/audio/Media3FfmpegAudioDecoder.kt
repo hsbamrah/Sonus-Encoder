@@ -67,7 +67,7 @@ internal class BufferedFdDataSource(
         pfd.statSize.takeIf { it > 0L } ?: C.LENGTH_UNSET.toLong()
     }
 
-    private val readBuffer = ByteArray(1024 * 1024) // 1 MB read-ahead for fast large-file throughput
+    private val readBuffer = ByteArray(256 * 1024) // 256 KB single-syscall read buffer (fast on both MKV sequential & MP4 random seeks)
     private var bufStartOffset = -1L
     private var bufLen = 0
     private var currentPos = 0L
@@ -105,16 +105,10 @@ internal class BufferedFdDataSource(
             length
         }
 
-        // Serve from 1 MB read-ahead buffer whenever currentPos falls inside it
+        // Serve from 256 KB read-ahead buffer whenever currentPos falls inside it
         if (bufStartOffset < 0L || currentPos < bufStartOffset || currentPos >= bufStartOffset + bufLen) {
-            channel.position(currentPos)
             val bb = ByteBuffer.wrap(readBuffer)
-            var filled = 0
-            while (filled < readBuffer.size) {
-                val r = channel.read(bb)
-                if (r <= 0) break
-                filled += r
-            }
+            val filled = channel.read(bb, currentPos)
             if (filled <= 0) {
                 return C.RESULT_END_OF_INPUT
             }

@@ -1,9 +1,13 @@
-name: Build Sonus Encoder APK (v1.1 · arm64-v8a)
+name: Build & Release Sonus Encoder APK (arm64-v8a)
 
 on:
   push:
     branches: [ main, master ]
+    tags: [ 'v*' ]
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build-apk:
@@ -12,6 +16,17 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Detect App Version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="$(grep -E 'versionName\s*=' app/build.gradle.kts | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')"
+          TAG="v${VER}"
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "Detected Sonus Encoder ${TAG}"
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -97,12 +112,63 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      - name: Build Debug APK (v1.1 · arm64-v8a)
+      - name: Build Debug APK (arm64-v8a)
         run: gradle assembleDebug --no-daemon --stacktrace
 
-      - name: Upload Debug APK Artifact (v1.1 · arm64-v8a)
+      - name: Package Versioned APK & Release Notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          SRC_APK="$(find app/build/outputs/apk/debug -maxdepth 1 -name '*.apk' | head -n 1)"
+          if [ -z "$SRC_APK" ]; then
+            echo "No built APK found"
+            exit 1
+          fi
+          OUT_APK="dist/sonus-encoder-${{ steps.version.outputs.tag }}-arm64.apk"
+          cp "$SRC_APK" "$OUT_APK"
+          sha256sum "$OUT_APK" > "${OUT_APK}.sha256"
+
+          python3 - <<'PY' > dist/release-notes.md
+          import os, re
+          tag = os.environ.get("RELEASE_TAG", "v1.5")
+          notes = f"## Sonus Encoder {tag} (arm64-v8a)\n\nBuilt automatically via GitHub Actions.\n"
+          if os.path.exists("CHANGELOG.md"):
+              text = open("CHANGELOG.md", encoding="utf-8").read()
+              m = re.search(rf"(## \[{re.escape(tag)}\].*?)(?=\n---\n|\n## \[|\Z)", text, re.S)
+              if m:
+                  notes = m.group(1).strip() + "\n"
+          print(notes)
+          PY
+        env:
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+
+      - name: Upload Debug APK Artifact (arm64-v8a)
         uses: actions/upload-artifact@v4
         with:
-          name: sonus-encoder-v1.1-arm64-debug-apk
-          path: app/build/outputs/apk/debug/*.apk
+          name: sonus-encoder-${{ steps.version.outputs.tag }}-arm64-apk
+          path: |
+            dist/*.apk
+            dist/*.sha256
           if-no-files-found: error
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK="dist/sonus-encoder-${TAG}-arm64.apk"
+          SHA="dist/sonus-encoder-${TAG}-arm64.apk.sha256"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" \
+              --title "Sonus Encoder ${TAG} (arm64-v8a)" \
+              --notes-file dist/release-notes.md
+            gh release upload "$TAG" "$APK" "$SHA" --clobber
+          else
+            gh release create "$TAG" "$APK" "$SHA" \
+              --title "Sonus Encoder ${TAG} (arm64-v8a)" \
+              --notes-file dist/release-notes.md \
+              --latest
+          fi
